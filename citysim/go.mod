@@ -2,8 +2,6 @@ module nimbleterminal.dev/ntplaygrounds/citysim
 
 go 1.26.8
 
-replace nimbleterminal.dev/nt3d => ../../nt3d
-
 require (
 	charm.land/bubbles/v2 v2.2.1
 	charm.land/bubbletea/v2 v2.1.1

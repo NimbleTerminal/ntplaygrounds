@@ -1,18 +1,32 @@
 # ntplaygrounds
 
-Standalone cross-library demos and experiments built on the [NimbleTerminal](https://github.com/NimbleTerminal) platform (`nt3d`, `ntactor`, `ntmaps`, `ntpicture`, `ntcanvas`).
+<p>
+    <a href="https://github.com/NimbleTerminal/ntplaygrounds/actions/workflows/ci.yml"><img src="https://github.com/NimbleTerminal/ntplaygrounds/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+    <a href="https://github.com/NimbleTerminal/ntplaygrounds/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+</p>
 
-## Demos
+Standalone cross-library demos and interactive playgrounds built on the [NimbleTerminal](https://github.com/NimbleTerminal) platform (`nt3d`, `ntactor`, `ntmaps`, `ntpicture`, `ntcanvas`, `booba`).
 
-| Demo | Description | Libraries |
+[**Try out the live WASM playgrounds in your browser.**](https://nimbleterminal.github.io/ntplaygrounds)
+
+## Playgrounds
+
+| Playground | Description | Libraries |
 | :--- | :--- | :--- |
-| [`citysim`](./citysim) | 3D neighborhood simulation (Flatiron, NYC) with stationary street vendors, Utility AI pedestrians (sidewalk/crosswalk vs. jaywalk routing), cars, lane-splitting motorcycles, and 1st/3rd-person Actor POV cameras. | `ntactor`, `nt3d`, `ntmaps` (OSM data), `ntpicture` |
+| [`citysim`](./citysim) ([Live WASM](https://nimbleterminal.github.io/ntplaygrounds/?demo=citysim)) | 3D neighborhood simulation (Flatiron, NYC) with stationary street vendors, Utility AI pedestrians (sidewalk/crosswalk vs. jaywalk routing), cars, lane-splitting motorcycles, and 1st/3rd-person Actor POV cameras. | `ntactor`, `nt3d`, `ntmaps` (OSM data), `ntpicture`, `booba` |
 
 ## Quickstart
 
 ```sh
 cd citysim
 go run .
+```
+
+Or build and serve the interactive browser WASM gallery locally:
+
+```sh
+task serve-wasm-site
+# Open http://localhost:8000/web/
 ```
 
 ## License

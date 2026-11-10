@@ -227,22 +227,11 @@ func (a *CitySceneAdapter) buildStaticCity(cm *CityMap) error {
 	return nil
 }
 
-// ApplyStyle updates the cel-shaded toon and outline rendering styles on the scene.
+// ApplyStyle updates the outline rendering styles on the scene.
 func (a *CitySceneAdapter) ApplyStyle() error {
-	var rootToon, actorToon nt3d.ToonStyle
-	if a.ToonOn {
-		rootToon = nt3d.ToonStyle{Bands: 3, Shade: cityShadeColor, Rim: 0}
-		actorToon = nt3d.ToonStyle{Bands: 3, Shade: cityShadeColor, Rim: 0.28}
-	}
-	if err := a.scene.SetToon(nt3d.Root, rootToon); err != nil {
-		return err
-	}
-	if err := a.scene.SetToon(a.actorsGroup, actorToon); err != nil {
-		return err
-	}
 	var ink nt3d.OutlineStyle
 	if a.OutlinesOn {
-		ink = nt3d.OutlineStyle{Width: 2, Color: cityInkColor, Crease: 32}
+		ink = nt3d.OutlineStyle{Width: 2, Color: cityInkColor}
 	}
 	for _, id := range []nt3d.NodeID{a.buildingsNode, a.actorsGroup} {
 		if err := a.scene.SetOutline(id, ink); err != nil {
