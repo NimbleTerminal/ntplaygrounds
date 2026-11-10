@@ -17,8 +17,12 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	zone "github.com/lrstanley/bubblezone/v2"
+	booba "nimbleterminal.dev/booba"
+	"nimbleterminal.dev/booba/actions"
+	"nimbleterminal.dev/booba/actions/bubblehelp"
 	"nimbleterminal.dev/nt3d"
 	nt3dmath "nimbleterminal.dev/nt3d/math"
 	nt3dwidget "nimbleterminal.dev/nt3d/widget"
@@ -34,6 +38,38 @@ func tickCmd() tea.Cmd {
 	})
 }
 
+type helpKeys []key.Binding
+
+func (k helpKeys) ShortHelp() []key.Binding  { return k }
+func (k helpKeys) FullHelp() [][]key.Binding { return [][]key.Binding{k} }
+
+func bindKey(label string, keys ...string) key.Binding {
+	return key.NewBinding(key.WithKeys(keys...), key.WithHelp(keys[0], label))
+}
+
+func runBooba(m *citySimModel) error {
+	wrapped, err := bubblehelp.NewModel(m, func(inner tea.Model) bubblehelp.Description {
+		d := inner.(*citySimModel)
+		return bubblehelp.Description{
+			Context: "ntplaygrounds-citysim",
+			Keys:    helpKeys(d.Help()),
+			Status:  actions.ProgramStatus{App: "citysim", Summary: d.Summary()},
+		}
+	}, bubblehelp.ModelOptions{
+		Adapter: bubblehelp.Options{
+			Customize: func(_ key.Binding, a *actions.Action) error {
+				first := 0
+				a.Preferred = &first
+				return nil
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return booba.Run(wrapped)
+}
+
 type citySimModel struct {
 	seed       uint64
 	radius     float64
@@ -45,15 +81,15 @@ type citySimModel struct {
 	view       *nt3dwidget.Model
 	zones      *zone.Manager
 
-	camMode        CameraMode
-	orbitCam       nt3d.Camera
-	selectedID     ntactor.ActorID
-	roleFilter     ActorRole
-	lookYawDeg     float64
-	lookPitchDeg   float64
-	paused         bool
-	closed         bool
-	width          int
+	camMode      CameraMode
+	orbitCam     nt3d.Camera
+	selectedID   ntactor.ActorID
+	roleFilter   ActorRole
+	lookYawDeg   float64
+	lookPitchDeg float64
+	paused       bool
+	closed       bool
+	width        int
 }
 
 func defaultOrbitCamera() nt3d.Camera {
@@ -128,6 +164,24 @@ func newCitySimModel(seed uint64, radius float64) (*citySimModel, error) {
 		selectedID: firstID,
 		width:      96,
 	}, nil
+}
+
+func (m *citySimModel) Help() []key.Binding {
+	return []key.Binding{
+		bindKey("Camera", "v"),
+		bindKey("Next actor", "]"),
+		bindKey("Event", "b"),
+		bindKey("+Vendor", "e"),
+		bindKey("Paths", "p"),
+		bindKey("Toon", "t"),
+		bindKey("Renderer", "m"),
+		bindKey("Pause", "space", " "),
+		bindKey("Quit", "q", "ctrl+c"),
+	}
+}
+
+func (m *citySimModel) Summary() string {
+	return m.SummaryLine()
 }
 
 func (m *citySimModel) close() {
@@ -257,7 +311,7 @@ func (m *citySimModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-	case tea.KeyPressMsg:
+	case tea.KeyMsg:
 		switch msg.String() {
 		case "q", "ctrl+c":
 			m.closed = true
@@ -273,14 +327,16 @@ func (m *citySimModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.orbitCam = m.view.Camera()
 			}
 			m.camMode = (m.camMode + 1) % 3
+			m.adapter.Sync(m.sim, m.selectedID, m.camMode == CamModePOV)
 			if m.camMode == CamModeOrbit {
-				return m, m.view.SetCamera(m.orbitCam)
+				return m, tea.Batch(m.view.SetCamera(m.orbitCam), m.view.Refresh())
 			}
-			return m, m.syncCameraToSelected()
+			return m, tea.Batch(m.syncCameraToSelected(), m.view.Refresh())
 		case "0":
 			m.camMode = CamModeOrbit
 			m.orbitCam = defaultOrbitCamera()
-			return m, m.view.SetCamera(m.orbitCam)
+			m.adapter.Sync(m.sim, m.selectedID, false)
+			return m, tea.Batch(m.view.SetCamera(m.orbitCam), m.view.Refresh())
 		case "]":
 			m.cycleActor(1)
 			m.adapter.Sync(m.sim, m.selectedID, m.camMode == CamModePOV)
@@ -380,7 +436,12 @@ func (m *citySimModel) SummaryLine() string {
 			jaywalkers++
 		}
 	}
-	return fmt.Sprintf("CitySim [%s] · tick=%d · bldgs=%d · peds=%d (jaywalking=%d) · cars=%d · motos=%d · vendors=%d · renderer=%s",
+	state := "LIVE"
+	if m.paused {
+		state = "PAUSED"
+	}
+	return fmt.Sprintf("CitySim [%s · %s] · tick=%d · bldgs=%d · peds=%d (jaywalking=%d) · cars=%d · motos=%d · vendors=%d · renderer=%s",
+		state,
 		m.camMode,
 		w.TickCount(),
 		len(m.cityMap.Buildings),
@@ -519,8 +580,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	p := tea.NewProgram(m)
-	if _, err := p.Run(); err != nil {
+	if err := runBooba(m); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}

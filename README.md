@@ -1,4 +1,4 @@
-# nt-demos
+# ntplaygrounds
 
 Standalone cross-library demos and experiments built on the [NimbleTerminal](https://github.com/NimbleTerminal) platform (`nt3d`, `ntactor`, `ntmaps`, `ntpicture`, `ntcanvas`).
 

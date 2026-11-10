@@ -475,7 +475,7 @@ func (s *CitySim) spawnVehicle(role ActorRole, idx int) {
 		return
 	}
 	rng := s.World.RNG()
-	startNode := s.Nav.RoadNodes[ (idx*3+rng.Intn(len(s.Nav.RoadNodes)))%len(s.Nav.RoadNodes) ]
+	startNode := s.Nav.RoadNodes[(idx*3+rng.Intn(len(s.Nav.RoadNodes)))%len(s.Nav.RoadNodes)]
 	startPos := s.Nav.RoadGraph.Position(startNode)
 
 	maxSpeed := 9.2

@@ -1,0 +1,133 @@
+# ntplaygrounds - Copyright (c) 2026 Neomantra Corp.
+
+version: '3'
+
+env:
+  GOWORK: 'off'
+
+tasks:
+  default:
+    desc: 'Run tests and build all demos'
+    cmds:
+      - task: test
+      - task: build
+
+  list:
+    desc: 'List available tasks'
+    cmds:
+      - task --list-all
+
+  fmt:
+    desc: 'Format Go source'
+    cmds:
+      - gofmt -w .
+
+  fmt-check:
+    desc: 'Check Go formatting without changing files'
+    cmds:
+      - |
+        files="$(gofmt -l .)"
+        if [ -n "$files" ]; then printf '%s\n' "$files"; exit 1; fi
+
+  go-tidy:
+    desc: 'Tidy module metadata in demo directories'
+    cmds:
+      - go -C citysim mod tidy
+
+  go-tidy-check:
+    aliases: [tidy-check]
+    desc: 'Check module metadata without changing files'
+    cmds:
+      - go -C citysim mod tidy -diff
+
+  go-verify:
+    desc: 'Verify downloaded module contents'
+    cmds:
+      - go -C citysim mod verify
+
+  test:
+    desc: 'Run tests across all demo modules'
+    cmds:
+      - go -C citysim test -mod=readonly ./...
+
+  test-race:
+    desc: 'Run tests with the race detector'
+    cmds:
+      - go -C citysim test -mod=readonly -race ./...
+
+  vet:
+    desc: 'Run go vet across all demo modules'
+    cmds:
+      - go -C citysim vet -mod=readonly ./...
+
+  cross:
+    desc: 'Vet and build across supported platforms without CGO'
+    env:
+      CGO_ENABLED: '0'
+    cmds:
+      - GOOS=windows GOARCH=amd64 go -C citysim vet -mod=readonly ./...
+      - GOOS=linux GOARCH=amd64 go -C citysim vet -mod=readonly ./...
+      - GOOS=darwin GOARCH=arm64 go -C citysim vet -mod=readonly ./...
+
+  build:
+    desc: 'Build demo binaries into bin/'
+    cmds:
+      - mkdir -p bin
+      - go -C citysim build -mod=readonly -o ../bin/citysim .
+
+  run-citysim:
+    desc: 'Run the interactive 3D city actor and traffic simulation demo'
+    interactive: true
+    cmds:
+      - go -C citysim run -mod=readonly . {{.CLI_ARGS}}
+
+  build-wasm:
+    desc: 'Compile all interactive demo WASM binaries into web/demos/'
+    cmds:
+      - mkdir -p web/demos
+      - for: [citysim]
+        cmd: GOWORK="{{.ROOT_DIR}}/wasm.work" GOOS=js GOARCH=wasm CGO_ENABLED=0 go -C {{.ITEM}} build -o ../web/demos/{{.ITEM}}.wasm .
+
+  build-wasm-site:
+    desc: 'Assemble the full WASM demo gallery into ./web for local serving or GitHub Pages'
+    cmds:
+      - task: build-wasm
+      - go -C citysim tool booba-assets --no-index ../web
+      - cp LICENSE web/LICENSE
+      - task: check-site
+
+  check-site:
+    desc: 'Check JavaScript syntax, site assets, and smoke-test all WASM demos'
+    cmds:
+      - node --check web/site.js
+      - node scripts/check-site.mjs
+      - for: [citysim]
+        cmd: node scripts/smoke-demo.mjs {{.ITEM}}
+
+  serve-wasm-site:
+    desc: 'Build and serve the WASM demo gallery at http://localhost:8000/web/'
+    cmds:
+      - task: build-wasm-site
+      - python3 -m http.server 8000 --bind 127.0.0.1
+
+  clean-wasm-site:
+    desc: 'Remove generated WASM assets from ./web while keeping tracked HTML/JS/CSS'
+    cmds:
+      - rm -rf web/demos web/booba web/ntwebterm web/ghostty-web web/wasm_exec.js web/app.wasm web/LICENSE
+
+  ci:
+    desc: 'Full portable CI gate'
+    cmds:
+      - task: fmt-check
+      - task: go-tidy-check
+      - task: go-verify
+      - task: test-race
+      - task: vet
+      - task: cross
+      - task: build
+
+  clean:
+    desc: 'Remove generated binaries and task artifacts'
+    cmds:
+      - task: clean-wasm-site
+      - rm -rf bin dist .task

@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ntplaygrounds · NimbleTerminal platform playgrounds</title>
+  <link rel="stylesheet" href="site.css?v=1">
+</head>
+<body>
+  <header><a class="brand" href="./">ntplaygrounds<span>Standalone 3D, map, and actor simulations on NimbleTerminal.</span></a><a href="https://github.com/nimbleterminal/ntplaygrounds">Source ↗</a></header>
+  <main>
+    <nav aria-label="Examples">
+      <a href="?demo=citysim" data-demo="citysim"><strong>CitySim 3D (Flatiron NYC)</strong><span>3D OSM neighborhood with stationary street vendors, Utility AI pedestrians (sidewalk vs. jaywalk), cars, motorcycles, and 1st/3rd-person Actor POV.</span></a>
+    </nav>
+    <section class="demo" aria-label="Live terminal example">
+      <div class="toolbar"><h1 id="title">CitySim 3D (Flatiron NYC)</h1><a id="restart" href="?demo=citysim">Restart ↻</a></div>
+      <div id="controls" role="group" aria-label="Terminal controls"></div>
+      <div class="terminal-frame"><div id="terminal"></div></div>
+      <p id="status" role="status">Starting terminal…</p>
+      <p id="help">Click the terminal to focus. Press q to quit; Restart starts a fresh session.</p>
+    </section>
+  </main>
+  <footer>
+    <span>Powered by <a href="https://nimbleterminal.dev/booba">booba</a> · Map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a> · <a href="LICENSE">Code license</a></span>
+    <span class="credit">Made with ❤️🤖🔥 for you by <a href="https://nimble.markets">Nimble.Markets</a></span>
+  </footer>
+  <script src="wasm_exec.js"></script>
+  <script type="module" src="site.js"></script>
+</body>
+</html>
