@@ -1,0 +1,8 @@
+/bin/
+/dist/
+.DS_Store
+*.test
+*.wasm
+*.exe
+go.work
+go.work.sum
