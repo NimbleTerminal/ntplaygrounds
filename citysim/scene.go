@@ -84,14 +84,40 @@ var (
 	}
 )
 
+// ZoneLOD represents the active Level-Of-Detail tier for a spatial city zone.
+type ZoneLOD uint8
+
+const (
+	ZoneLOD0      ZoneLOD = iota // Near: full footprints + crease outlines + roads + sidewalks + crosswalks
+	ZoneLOD1                     // Mid: full footprints (no outlines) + roadbeds only
+	ZoneLOD2                     // Far: low-poly AABB massing boxes (no outlines, no street ribbons)
+	ZoneLODCulled                // Behind camera / outside view cone: 0 triangles
+)
+
+type zoneSceneChunk struct {
+	zone        CityZone
+	bldgNode    nt3d.NodeID
+	streetNode  nt3d.NodeID
+	bldgLOD0    nt3d.Geometry
+	bldgLOD2    nt3d.Geometry
+	streetLOD0  nt3d.Geometry
+	streetLOD1  nt3d.Geometry
+	currentLOD  ZoneLOD
+	currentOutl bool
+	initialized bool
+}
+
 // CitySceneAdapter synchronizes the abstract CitySim into an nt3d.Scene.
 type CitySceneAdapter struct {
+	cityMap       *CityMap
 	scene         *nt3d.Scene
 	buildingsNode nt3d.NodeID
 	streetsNode   nt3d.NodeID
 	actorsGroup   nt3d.NodeID
 	pathsNode     nt3d.NodeID
 	markerNode    nt3d.NodeID
+	zoneChunks    []zoneSceneChunk
+	LODCounts     [4]int
 
 	actorNodes   map[ntactor.ActorID]nt3d.NodeID
 	nodeToActor  map[nt3d.NodeID]ntactor.ActorID
@@ -117,6 +143,7 @@ func NewCitySceneAdapter(cm *CityMap) (*CitySceneAdapter, error) {
 	scene.SetPickIndexing(true)
 
 	a := &CitySceneAdapter{
+		cityMap:      cm,
 		scene:        scene,
 		actorNodes:   make(map[ntactor.ActorID]nt3d.NodeID),
 		nodeToActor:  make(map[nt3d.NodeID]ntactor.ActorID),
@@ -173,65 +200,211 @@ func (a *CitySceneAdapter) buildStaticCity(cm *CityMap) error {
 		return err
 	}
 
-	// Sidewalk ribbons (Z = 0.02m).
-	sidewalkGeo := buildSegmentRibbons(cm.Sidewalks, 0.02, citySidewalkColor)
-	if len(sidewalkGeo.Vertices) > 0 {
-		swID, err := a.scene.Add(a.streetsNode, "sidewalks")
+	// Build per-zone multi-tier LOD meshes for buildings and streets.
+	a.zoneChunks = make([]zoneSceneChunk, len(cm.Zones))
+	for i, z := range cm.Zones {
+		bNode, err := a.scene.Add(a.buildingsNode, fmt.Sprintf("zone-bldgs-%d-%d", z.Col, z.Row))
 		if err != nil {
 			return err
 		}
-		if err := a.scene.SetNodeGeometry(swID, sidewalkGeo); err != nil {
-			return err
-		}
-	}
-
-	// Roadbed ribbons (Z = 0.05m).
-	roadGeo := buildSegmentRibbons(cm.RoadSegs, 0.05, cityRoadColor)
-	if len(roadGeo.Vertices) > 0 {
-		rdID, err := a.scene.Add(a.streetsNode, "roads")
+		sNode, err := a.scene.Add(a.streetsNode, fmt.Sprintf("zone-streets-%d-%d", z.Col, z.Row))
 		if err != nil {
 			return err
 		}
-		if err := a.scene.SetNodeGeometry(rdID, roadGeo); err != nil {
-			return err
+
+		bLOD0, bLOD2 := buildZoneBuildingLODs(z.RenderBuildings)
+		sLOD1 := buildSegmentRibbons(z.RoadSegs, 0.05, cityRoadColor)
+		sLOD0 := mergeGeometries(
+			buildSegmentRibbons(z.Sidewalks, 0.02, citySidewalkColor),
+			sLOD1,
+			buildCrosswalkZebras(z.Crosswalks, 0.08, cityCrosswalkCol),
+		)
+
+		a.zoneChunks[i] = zoneSceneChunk{
+			zone:       z,
+			bldgNode:   bNode,
+			streetNode: sNode,
+			bldgLOD0:   bLOD0,
+			bldgLOD2:   bLOD2,
+			streetLOD0: sLOD0,
+			streetLOD1: sLOD1,
 		}
 	}
 
-	// Crosswalk zebra ribbons (Z = 0.08m).
-	cwGeo := buildCrosswalkZebras(cm.Crosswalks, 0.08, cityCrosswalkCol)
-	if len(cwGeo.Vertices) > 0 {
-		cwID, err := a.scene.Add(a.streetsNode, "crosswalks")
-		if err != nil {
-			return err
-		}
-		if err := a.scene.SetNodeGeometry(cwID, cwGeo); err != nil {
-			return err
-		}
-	}
+	a.UpdateZoneLODs(defaultOrbitCamera(cm.HalfExtent), CamModeOrbit)
+	return nil
+}
 
-	// Extruded buildings painted deterministically by ID hash and batched into a single mesh.
-	var mergedBuildings nt3d.Geometry
-	for _, b := range cm.Buildings {
+func buildZoneBuildingLODs(buildings []BuildingVolume) (lod0, lod2 nt3d.Geometry) {
+	for _, b := range buildings {
 		h := fnv.New32a()
 		_, _ = h.Write([]byte(b.ID))
 		col := buildingPalette[h.Sum32()%uint32(len(buildingPalette))]
-		base := uint32(len(mergedBuildings.Vertices))
+
+		base0 := uint32(len(lod0.Vertices))
 		for _, v := range b.Geometry.Vertices {
 			v.Color = col
-			mergedBuildings.Vertices = append(mergedBuildings.Vertices, v)
+			lod0.Vertices = append(lod0.Vertices, v)
 		}
 		for _, idx := range b.Geometry.Indices {
-			mergedBuildings.Indices = append(mergedBuildings.Indices, base+idx)
+			lod0.Indices = append(lod0.Indices, base0+idx)
+		}
+
+		// LOD2: simplified 5-face AABB massing block for structures >= 6.5m tall.
+		if b.TopZ-b.BaseZ >= 6.5 {
+			appendMassingBox(&lod2, float32(b.MinX), float32(b.MinY), float32(b.MaxX), float32(b.MaxY), float32(b.BaseZ), float32(b.TopZ), col)
 		}
 	}
-	if len(mergedBuildings.Vertices) > 0 {
-		mergedBuildings.Bounds = nt3d.GeometryBounds(mergedBuildings)
-		if err := a.scene.SetNodeGeometry(a.buildingsNode, mergedBuildings); err != nil {
-			return err
+	if len(lod0.Vertices) > 0 {
+		lod0.Bounds = nt3d.GeometryBounds(lod0)
+	}
+	if len(lod2.Vertices) > 0 {
+		lod2.Bounds = nt3d.GeometryBounds(lod2)
+	}
+	return lod0, lod2
+}
+
+func appendMassingBox(dst *nt3d.Geometry, minX, minY, maxX, maxY, baseZ, topZ float32, c color.RGBA) {
+	type face struct {
+		n  nt3dmath.Vec3
+		p0 nt3dmath.Vec3
+		p1 nt3dmath.Vec3
+		p2 nt3dmath.Vec3
+		p3 nt3dmath.Vec3
+	}
+	faces := [5]face{
+		// Roof (+Z)
+		{nt3dmath.Vec3{Z: 1}, nt3dmath.Vec3{X: minX, Y: minY, Z: topZ}, nt3dmath.Vec3{X: maxX, Y: minY, Z: topZ}, nt3dmath.Vec3{X: maxX, Y: maxY, Z: topZ}, nt3dmath.Vec3{X: minX, Y: maxY, Z: topZ}},
+		// South (-Y)
+		{nt3dmath.Vec3{Y: -1}, nt3dmath.Vec3{X: minX, Y: minY, Z: baseZ}, nt3dmath.Vec3{X: maxX, Y: minY, Z: baseZ}, nt3dmath.Vec3{X: maxX, Y: minY, Z: topZ}, nt3dmath.Vec3{X: minX, Y: minY, Z: topZ}},
+		// East (+X)
+		{nt3dmath.Vec3{X: 1}, nt3dmath.Vec3{X: maxX, Y: minY, Z: baseZ}, nt3dmath.Vec3{X: maxX, Y: maxY, Z: baseZ}, nt3dmath.Vec3{X: maxX, Y: maxY, Z: topZ}, nt3dmath.Vec3{X: maxX, Y: minY, Z: topZ}},
+		// North (+Y)
+		{nt3dmath.Vec3{Y: 1}, nt3dmath.Vec3{X: maxX, Y: maxY, Z: baseZ}, nt3dmath.Vec3{X: minX, Y: maxY, Z: baseZ}, nt3dmath.Vec3{X: minX, Y: maxY, Z: topZ}, nt3dmath.Vec3{X: maxX, Y: maxY, Z: topZ}},
+		// West (-X)
+		{nt3dmath.Vec3{X: -1}, nt3dmath.Vec3{X: minX, Y: maxY, Z: baseZ}, nt3dmath.Vec3{X: minX, Y: minY, Z: baseZ}, nt3dmath.Vec3{X: minX, Y: minY, Z: topZ}, nt3dmath.Vec3{X: minX, Y: maxY, Z: topZ}},
+	}
+	for _, f := range faces {
+		o := uint32(len(dst.Vertices))
+		dst.Vertices = append(dst.Vertices,
+			nt3d.Vertex{Position: f.p0, Normal: f.n, Color: c},
+			nt3d.Vertex{Position: f.p1, Normal: f.n, Color: c},
+			nt3d.Vertex{Position: f.p2, Normal: f.n, Color: c},
+			nt3d.Vertex{Position: f.p3, Normal: f.n, Color: c},
+		)
+		dst.Indices = append(dst.Indices, o, o+1, o+2, o, o+2, o+3)
+	}
+}
+
+func mergeGeometries(geos ...nt3d.Geometry) nt3d.Geometry {
+	var out nt3d.Geometry
+	for _, g := range geos {
+		if len(g.Vertices) == 0 {
+			continue
+		}
+		base := uint32(len(out.Vertices))
+		out.Vertices = append(out.Vertices, g.Vertices...)
+		for _, idx := range g.Indices {
+			out.Indices = append(out.Indices, base+idx)
+		}
+	}
+	if len(out.Vertices) > 0 {
+		out.Bounds = nt3d.GeometryBounds(out)
+	}
+	return out
+}
+
+// UpdateZoneLODs dynamically assigns each spatial zone to LOD0 (near), LOD1 (mid),
+// LOD2 (far massing), or Culled (behind camera / out of cone) and updates only
+// changed scene nodes.
+func (a *CitySceneAdapter) UpdateZoneLODs(cam nt3d.Camera, mode CameraMode) {
+	a.LODCounts = [4]int{}
+	var ink nt3d.OutlineStyle
+	if a.OutlinesOn {
+		ink = nt3d.OutlineStyle{Width: 2, Color: cityInkColor, Crease: 30}
+	}
+
+	refX := float64(cam.Target.X)
+	refY := float64(cam.Target.Y)
+	eyeX, eyeY := refX, refY
+	fwdX, fwdY := 0.0, 1.0
+	if mode != CamModeOrbit {
+		eye := cam.Eye()
+		eyeX = float64(eye.X)
+		eyeY = float64(eye.Y)
+		refX, refY = eyeX, eyeY
+		dx := float64(cam.Target.X - eye.X)
+		dy := float64(cam.Target.Y - eye.Y)
+		if l := math.Hypot(dx, dy); l > 1e-5 {
+			fwdX, fwdY = dx/l, dy/l
 		}
 	}
 
-	return nil
+	for i := range a.zoneChunks {
+		ch := &a.zoneChunks[i]
+		dx := ch.zone.Center.X - refX
+		dy := ch.zone.Center.Y - refY
+		dist := math.Max(0, math.Hypot(dx, dy)-ch.zone.Radius)
+
+		var lod ZoneLOD
+		if mode != CamModeOrbit {
+			toX := ch.zone.Center.X - eyeX
+			toY := ch.zone.Center.Y - eyeY
+			along := toX*fwdX + toY*fwdY
+			perp := math.Abs(-toX*fwdY + toY*fwdX)
+			switch {
+			case along < -(ch.zone.Radius + 24.0):
+				lod = ZoneLODCulled
+			case along > 0 && perp > along*1.45+ch.zone.Radius+32.0:
+				lod = ZoneLODCulled
+			case dist <= 440.0:
+				lod = ZoneLOD0
+			case dist <= 950.0:
+				lod = ZoneLOD1
+			default:
+				lod = ZoneLOD2
+			}
+		} else {
+			switch {
+			case dist <= 520.0:
+				lod = ZoneLOD0
+			case dist <= 1150.0:
+				lod = ZoneLOD1
+			default:
+				lod = ZoneLOD2
+			}
+		}
+
+		a.LODCounts[lod]++
+		wantOutl := a.OutlinesOn && lod == ZoneLOD0
+		if ch.initialized && ch.currentLOD == lod && ch.currentOutl == wantOutl {
+			continue
+		}
+
+		switch lod {
+		case ZoneLOD0:
+			_ = a.scene.SetNodeGeometry(ch.bldgNode, ch.bldgLOD0)
+			_ = a.scene.SetNodeGeometry(ch.streetNode, ch.streetLOD0)
+		case ZoneLOD1:
+			_ = a.scene.SetNodeGeometry(ch.bldgNode, ch.bldgLOD0)
+			_ = a.scene.SetNodeGeometry(ch.streetNode, ch.streetLOD1)
+		case ZoneLOD2:
+			_ = a.scene.SetNodeGeometry(ch.bldgNode, ch.bldgLOD2)
+			_ = a.scene.SetNodeGeometry(ch.streetNode, nt3d.Geometry{})
+		case ZoneLODCulled:
+			_ = a.scene.SetNodeGeometry(ch.bldgNode, nt3d.Geometry{})
+			_ = a.scene.SetNodeGeometry(ch.streetNode, nt3d.Geometry{})
+		}
+
+		if wantOutl {
+			_ = a.scene.SetOutline(ch.bldgNode, ink)
+		} else {
+			_ = a.scene.SetOutline(ch.bldgNode, nt3d.OutlineStyle{})
+		}
+		ch.currentLOD = lod
+		ch.currentOutl = wantOutl
+		ch.initialized = true
+	}
 }
 
 func (a *CitySceneAdapter) toonStyle(rim float32) nt3d.ToonStyle {
@@ -258,10 +431,18 @@ func (a *CitySceneAdapter) ApplyStyle() error {
 	if a.OutlinesOn {
 		ink = nt3d.OutlineStyle{Width: 2, Color: cityInkColor, Crease: 30}
 	}
-	for _, id := range []nt3d.NodeID{a.buildingsNode, a.actorsGroup} {
-		if err := a.scene.SetOutline(id, ink); err != nil {
-			return err
+	if err := a.scene.SetOutline(a.actorsGroup, ink); err != nil {
+		return err
+	}
+	for i := range a.zoneChunks {
+		ch := &a.zoneChunks[i]
+		wantOutl := a.OutlinesOn && ch.currentLOD == ZoneLOD0
+		if wantOutl {
+			_ = a.scene.SetOutline(ch.bldgNode, ink)
+		} else {
+			_ = a.scene.SetOutline(ch.bldgNode, nt3d.OutlineStyle{})
 		}
+		ch.currentOutl = wantOutl
 	}
 	return nil
 }
@@ -435,7 +616,7 @@ func (a *CitySceneAdapter) pathColorForActor(act *ntactor.Actor, st *ActorBrainS
 }
 
 // ComputeActorCamera computes the 3rd-person Chase or 1st-person POV camera for act.
-func ComputeActorCamera(base nt3d.Camera, act *ntactor.Actor, mode CameraMode, yawOffsetDeg, pitchOffsetDeg float64) nt3d.Camera {
+func ComputeActorCamera(base nt3d.Camera, cm *CityMap, act *ntactor.Actor, mode CameraMode, yawOffsetDeg, pitchOffsetDeg float64) nt3d.Camera {
 	if act == nil || mode == CamModeOrbit {
 		return base
 	}
@@ -471,6 +652,15 @@ func ComputeActorCamera(base nt3d.Camera, act *ntactor.Actor, mode CameraMode, y
 		}
 		horizFwd := nt3dmath.Vec3{X: float32(math.Cos(yaw)), Y: float32(math.Sin(yaw)), Z: 0}
 		eye := pos.Sub(horizFwd.Scale(chaseDist)).Add(nt3dmath.Vec3{Z: chaseHeight})
+		if cm != nil {
+			for step := 1.0; step >= 0.25; step -= 0.15 {
+				cand := pos.Sub(horizFwd.Scale(chaseDist * float32(step))).Add(nt3dmath.Vec3{Z: chaseHeight})
+				if !cm.InsideAnyBuilding(ntactor.Vec3{X: float64(cand.X), Y: float64(cand.Y), Z: float64(cand.Z)}, 1.2) {
+					eye = cand
+					break
+				}
+			}
+		}
 		target := pos.Add(horizFwd.Scale(8.0)).Add(nt3dmath.Vec3{Z: 1.8})
 		cam = cam.LookDirection(eye, target.Sub(eye))
 		cam.YFOV = 62 * math.Pi / 180

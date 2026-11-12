@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"flag"
 	"fmt"
@@ -109,7 +110,12 @@ func defaultOrbitCamera(halfExtent float64) nt3d.Camera {
 	cam.Alpha = 38
 	cam.Beta = -64
 	cam.Distance = 130
-	if halfExtent > 0 && halfExtent <= 140 {
+	switch {
+	case halfExtent > 800:
+		cam.Distance = 320
+	case halfExtent > 400:
+		cam.Distance = 210
+	case halfExtent > 0 && halfExtent <= 140:
 		cam.Distance = 105
 	}
 	cam.Target = nt3dmath.Vec3{X: -18, Y: 32, Z: 3}
@@ -233,13 +239,15 @@ func (m *citySimModel) stepOnce() {
 
 func (m *citySimModel) syncCameraToSelected() tea.Cmd {
 	if m.camMode == CamModeOrbit {
+		m.adapter.UpdateZoneLODs(m.view.Camera(), m.camMode)
 		return nil
 	}
 	act := m.sim.World.ActorByID(m.selectedID)
 	if act == nil {
 		return nil
 	}
-	cam := ComputeActorCamera(m.view.Camera(), act, m.camMode, m.lookYawDeg, m.lookPitchDeg)
+	cam := ComputeActorCamera(m.view.Camera(), m.cityMap, act, m.camMode, m.lookYawDeg, m.lookPitchDeg)
+	m.adapter.UpdateZoneLODs(cam, m.camMode)
 	return m.view.SetCamera(cam)
 }
 
@@ -358,12 +366,14 @@ func (m *citySimModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.adapter.Sync(m.sim, m.selectedID, m.camMode == CamModePOV)
 			if m.camMode == CamModeOrbit {
 				m.orbitCam = sanitizeOrbitCamera(m.orbitCam)
+				m.adapter.UpdateZoneLODs(m.orbitCam, m.camMode)
 				return m, tea.Batch(m.view.SetCamera(m.orbitCam), m.view.Refresh())
 			}
 			return m, tea.Batch(m.syncCameraToSelected(), m.view.Refresh())
 		case "0":
 			m.camMode = CamModeOrbit
 			m.orbitCam = defaultOrbitCamera(m.cityMap.HalfExtent)
+			m.adapter.UpdateZoneLODs(m.orbitCam, m.camMode)
 			m.adapter.Sync(m.sim, m.selectedID, false)
 			return m, tea.Batch(m.view.SetCamera(m.orbitCam), m.view.Refresh())
 		case "]":
@@ -461,6 +471,7 @@ func (m *citySimModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		prevDist := m.view.Camera().Distance
 		_, cmd := m.view.Update(msg)
 		m.orbitCam = sanitizeOrbitCamera(m.view.Camera())
+		m.adapter.UpdateZoneLODs(m.orbitCam, m.camMode)
 		if m.orbitCam.Distance != prevDist {
 			return m, tea.Batch(cmd, m.view.SetCamera(m.orbitCam))
 		}
@@ -487,11 +498,16 @@ func (m *citySimModel) SummaryLine() string {
 	if m.paused {
 		state = "PAUSED"
 	}
-	return fmt.Sprintf("CitySim [%s · %s] · tick=%d · bldgs=%d · peds=%d (jaywalking=%d) · cars=%d · motos=%d · vendors=%d · renderer=%s",
+	c := m.adapter.LODCounts
+	activeZones := c[ZoneLOD0] + c[ZoneLOD1] + c[ZoneLOD2]
+	return fmt.Sprintf("CitySim [%s · %s] · tick=%d · bldgs=%d · zones=%d/%d (lod=%d/%d/%d) · peds=%d (jaywalking=%d) · cars=%d · motos=%d · vendors=%d · renderer=%s",
 		state,
 		m.camMode,
 		w.TickCount(),
 		len(m.cityMap.Buildings),
+		activeZones,
+		len(m.cityMap.Zones),
+		c[ZoneLOD0], c[ZoneLOD1], c[ZoneLOD2],
 		len(peds),
 		jaywalkers,
 		len(w.FindByTag(string(RoleCar))),
@@ -606,15 +622,24 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		if err := os.WriteFile(*fetchOSM, data, 0o644); err != nil {
+		outBytes := data
+		if strings.HasSuffix(*fetchOSM, ".gz") {
+			var gzBuf bytes.Buffer
+			zw, _ := gzip.NewWriterLevel(&gzBuf, gzip.BestCompression)
+			_, _ = zw.Write(data)
+			_ = zw.Close()
+			outBytes = gzBuf.Bytes()
+		}
+		if err := os.WriteFile(*fetchOSM, outBytes, 0o644); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
 		nav := BuildCityNav(cm)
 		c := bounds.Center()
-		fmt.Fprintf(stdout, "Wrote %s (%d bytes) | center=(%.4f, %.4f) bounds=[%.4f, %.4f .. %.4f, %.4f] (%.0fm x %.0fm) | buildings=%d roads=%d roadNodes=%d (entries=%d) sidewalks=%d crosswalks=%d landmarks=%d\n",
-			*fetchOSM, len(data), c.Lat, c.Lon, bounds.South, bounds.West, bounds.North, bounds.East,
+		fmt.Fprintf(stdout, "Wrote %s (%d bytes) | center=(%.4f, %.4f) bounds=[%.4f, %.4f .. %.4f, %.4f] (%.0fm x %.0fm) | zones=%d (%dx%d) | buildings=%d roads=%d roadNodes=%d (entries=%d) sidewalks=%d crosswalks=%d landmarks=%d\n",
+			*fetchOSM, len(outBytes), c.Lat, c.Lon, bounds.South, bounds.West, bounds.North, bounds.East,
 			cm.Max.X-cm.Min.X, cm.Max.Y-cm.Min.Y,
+			len(cm.Zones), cm.ZoneCols, cm.ZoneRows,
 			len(cm.Buildings), len(cm.RoadWays), nav.RoadGraph.NodeCount(), len(nav.EntryNodes),
 			len(cm.Sidewalks), len(cm.Crosswalks), len(cm.Landmarks))
 		return 0

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	_ "embed"
 	"fmt"
@@ -74,20 +75,42 @@ type PathSegment struct {
 	Width float64
 }
 
+// DefaultZoneSize is the side length in meters of each spatial/LOD zone chunk.
+const DefaultZoneSize = 320.0
+
+// CityZone represents a spatial tile of the city used for O(1) spatial queries
+// and multi-tier 3D scene LOD / frustum culling.
+type CityZone struct {
+	Index             int
+	Col, Row          int
+	Min, Max          ntactor.Vec3
+	Center            ntactor.Vec3
+	Radius            float64
+	RenderBuildings   []BuildingVolume
+	ColliderBuildings []BuildingVolume
+	RoadSegs          []PathSegment
+	ColliderRoads     []PathSegment
+	Sidewalks         []PathSegment
+	Crosswalks        []PathSegment
+}
+
 // CityMap contains the compiled 3D geometry and topological layers of a neighborhood block.
 type CityMap struct {
-	Name        string
-	Attribution string
-	HalfExtent  float64
-	Min, Max    ntactor.Vec3
-	Scene       city.Scene
-	Buildings   []BuildingVolume
-	RoadWays    []RoadWay
-	RoadSegs    []PathSegment
-	Sidewalks   []PathSegment
-	Crosswalks  []PathSegment
-	VendorSpots []ntactor.Vec3
-	Landmarks   []ntactor.Vec3
+	Name               string
+	Attribution        string
+	HalfExtent         float64
+	Min, Max           ntactor.Vec3
+	Scene              city.Scene
+	Buildings          []BuildingVolume
+	RoadWays           []RoadWay
+	RoadSegs           []PathSegment
+	Sidewalks          []PathSegment
+	Crosswalks         []PathSegment
+	VendorSpots        []ntactor.Vec3
+	Landmarks          []ntactor.Vec3
+	ZoneSize           float64
+	ZoneCols, ZoneRows int
+	Zones              []CityZone
 }
 
 // FetchAndCompactOSM downloads OpenStreetMap elements for bounds (using the OSM Map API v0.6
@@ -103,28 +126,56 @@ func FetchAndCompactOSM(ctx context.Context, bounds Bounds, useOverpass bool) ([
 		useOverpass = true
 	}
 
-	var req *http.Request
-	var err error
+	client := &http.Client{Timeout: 90 * time.Second}
 	if useOverpass {
 		box := fmt.Sprintf("%.7f,%.7f,%.7f,%.7f", bounds.South, bounds.West, bounds.North, bounds.East)
 		query := fmt.Sprintf(`[out:json][timeout:60];(way["building"](%[1]s);way["building:part"](%[1]s);way["highway"](%[1]s);relation["building"](%[1]s);relation["building:part"](%[1]s););(._;>;);out body;`, box)
-		req, err = http.NewRequestWithContext(ctx, http.MethodPost, "https://overpass-api.de/api/interpreter", strings.NewReader(url.Values{"data": {query}}.Encode()))
-		if err != nil {
-			return nil, err
+		endpoints := []string{
+			"https://overpass.private.coffee/api/interpreter",
+			"https://overpass-api.de/api/interpreter",
+			"https://maps.mail.ru/osm/tools/overpass/api/interpreter",
 		}
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	} else {
-		u := fmt.Sprintf("https://api.openstreetmap.org/api/0.6/map.json?bbox=%.7f,%.7f,%.7f,%.7f",
-			bounds.West, bounds.South, bounds.East, bounds.North)
-		req, err = http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			return nil, err
+		var lastErr error
+		for _, ep := range endpoints {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep, strings.NewReader(url.Values{"data": {query}}.Encode()))
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("User-Agent", "ntplaygrounds-citysim/1.0 (+https://nimbleterminal.dev)")
+			req.Header.Set("Accept", "application/json")
+			resp, err := client.Do(req)
+			if err != nil {
+				lastErr = fmt.Errorf("fetch Overpass (%s): %w", ep, err)
+				continue
+			}
+			if resp.StatusCode != http.StatusOK {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+				_ = resp.Body.Close()
+				lastErr = fmt.Errorf("fetch Overpass (%s): HTTP %d: %s", ep, resp.StatusCode, strings.TrimSpace(string(body)))
+				continue
+			}
+			compact, err := city.CompactJSON(resp.Body, bounds)
+			_ = resp.Body.Close()
+			if err != nil {
+				lastErr = fmt.Errorf("compact Overpass (%s): %w", ep, err)
+				continue
+			}
+			return compact, nil
 		}
+		return nil, lastErr
+	}
+
+	u := fmt.Sprintf("https://api.openstreetmap.org/api/0.6/map.json?bbox=%.7f,%.7f,%.7f,%.7f",
+		bounds.West, bounds.South, bounds.East, bounds.North)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
 	}
 	req.Header.Set("User-Agent", "ntplaygrounds-citysim/1.0 (+https://nimbleterminal.dev)")
 	req.Header.Set("Accept", "application/json")
 
-	client := &http.Client{Timeout: 90 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetch OSM data: %w", err)
@@ -146,12 +197,24 @@ func LoadBundledCity(halfExtent float64) (*CityMap, error) {
 	return DecodeCity(bytes.NewReader(bundledNeighborhoodJSON), DefaultBounds(), halfExtent)
 }
 
-// DecodeCity parses OSM JSON via ntmaps/city and builds buildings, driveable roads,
-// sidewalks, and crosswalks.
+// DecodeCity parses OSM JSON (plain or gzip-compressed) via ntmaps/city and builds
+// buildings, driveable roads, sidewalks, crosswalks, and spatial/LOD zones.
 func DecodeCity(r io.Reader, fallbackBounds Bounds, halfExtent float64) (*CityMap, error) {
 	raw, err := io.ReadAll(r)
 	if err != nil {
 		return nil, err
+	}
+	if len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+		zr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			return nil, fmt.Errorf("citysim: gunzip OSM JSON: %w", err)
+		}
+		uncompressed, err := io.ReadAll(zr)
+		_ = zr.Close()
+		if err != nil {
+			return nil, fmt.Errorf("citysim: gunzip OSM JSON: %w", err)
+		}
+		raw = uncompressed
 	}
 	dataset, err := city.Decode(bytes.NewReader(raw))
 	if err != nil {
@@ -233,6 +296,9 @@ func DecodeCity(r io.Reader, fallbackBounds Bounds, halfExtent float64) (*CityMa
 		if len(w.Points) < 2 {
 			continue
 		}
+		if w.Highway == "service" || w.Tags["tunnel"] != "" || w.Tags["indoor"] == "yes" {
+			continue
+		}
 		width := w.Width
 		if width <= 0 {
 			width = roadWidthForHighway(w.Highway)
@@ -282,17 +348,170 @@ func DecodeCity(r io.Reader, fallbackBounds Bounds, halfExtent float64) (*CityMa
 	appendWaysAsSegments(&cm.Sidewalks, scene.Plazas, 4.2)
 	appendWaysAsSegments(&cm.Crosswalks, scene.Crosswalks, 3.0)
 
+	cm.buildZones(DefaultZoneSize)
 	cm.discoverVendorSpotsAndLandmarks()
 	return cm, nil
 }
 
+func (cm *CityMap) buildZones(zoneSize float64) {
+	if zoneSize <= 40 {
+		zoneSize = DefaultZoneSize
+	}
+	cm.ZoneSize = zoneSize
+	spanX := math.Max(1.0, cm.Max.X-cm.Min.X)
+	spanY := math.Max(1.0, cm.Max.Y-cm.Min.Y)
+	cm.ZoneCols = max(1, int(math.Ceil(spanX/zoneSize)))
+	cm.ZoneRows = max(1, int(math.Ceil(spanY/zoneSize)))
+	cm.Zones = make([]CityZone, cm.ZoneCols*cm.ZoneRows)
+
+	for row := 0; row < cm.ZoneRows; row++ {
+		for col := 0; col < cm.ZoneCols; col++ {
+			idx := row*cm.ZoneCols + col
+			minX := cm.Min.X + float64(col)*zoneSize
+			minY := cm.Min.Y + float64(row)*zoneSize
+			maxX := math.Min(cm.Max.X, minX+zoneSize)
+			maxY := math.Min(cm.Max.Y, minY+zoneSize)
+			cx := (minX + maxX) * 0.5
+			cy := (minY + maxY) * 0.5
+			rad := math.Hypot(maxX-cx, maxY-cy)
+			cm.Zones[idx] = CityZone{
+				Index:  idx,
+				Col:    col,
+				Row:    row,
+				Min:    ntactor.Vec3{X: minX, Y: minY, Z: 0},
+				Max:    ntactor.Vec3{X: maxX, Y: maxY, Z: cm.Max.Z},
+				Center: ntactor.Vec3{X: cx, Y: cy, Z: 0},
+				Radius: rad,
+			}
+		}
+	}
+
+	zoneCoords := func(x, y float64) (col, row int) {
+		col = int(math.Floor((x - cm.Min.X) / zoneSize))
+		row = int(math.Floor((y - cm.Min.Y) / zoneSize))
+		col = max(0, min(cm.ZoneCols-1, col))
+		row = max(0, min(cm.ZoneRows-1, row))
+		return col, row
+	}
+
+	const colliderPad = 6.0
+	for _, b := range cm.Buildings {
+		cx := (b.MinX + b.MaxX) * 0.5
+		cy := (b.MinY + b.MaxY) * 0.5
+		col, row := zoneCoords(cx, cy)
+		zIdx := row*cm.ZoneCols + col
+		cm.Zones[zIdx].RenderBuildings = append(cm.Zones[zIdx].RenderBuildings, b)
+
+		c0, r0 := zoneCoords(b.MinX-colliderPad, b.MinY-colliderPad)
+		c1, r1 := zoneCoords(b.MaxX+colliderPad, b.MaxY+colliderPad)
+		for r := r0; r <= r1; r++ {
+			for c := c0; c <= c1; c++ {
+				idx := r*cm.ZoneCols + c
+				cm.Zones[idx].ColliderBuildings = append(cm.Zones[idx].ColliderBuildings, b)
+			}
+		}
+	}
+
+	const roadPad = 14.0
+	for _, seg := range cm.RoadSegs {
+		mid := seg.A.Add(seg.B).Scale(0.5)
+		col, row := zoneCoords(mid.X, mid.Y)
+		cm.Zones[row*cm.ZoneCols+col].RoadSegs = append(cm.Zones[row*cm.ZoneCols+col].RoadSegs, seg)
+
+		c0, r0 := zoneCoords(math.Min(seg.A.X, seg.B.X)-roadPad, math.Min(seg.A.Y, seg.B.Y)-roadPad)
+		c1, r1 := zoneCoords(math.Max(seg.A.X, seg.B.X)+roadPad, math.Max(seg.A.Y, seg.B.Y)+roadPad)
+		for r := r0; r <= r1; r++ {
+			for c := c0; c <= c1; c++ {
+				idx := r*cm.ZoneCols + c
+				cm.Zones[idx].ColliderRoads = append(cm.Zones[idx].ColliderRoads, seg)
+			}
+		}
+	}
+
+	for _, seg := range cm.Sidewalks {
+		mid := seg.A.Add(seg.B).Scale(0.5)
+		col, row := zoneCoords(mid.X, mid.Y)
+		cm.Zones[row*cm.ZoneCols+col].Sidewalks = append(cm.Zones[row*cm.ZoneCols+col].Sidewalks, seg)
+	}
+
+	for _, seg := range cm.Crosswalks {
+		mid := seg.A.Add(seg.B).Scale(0.5)
+		col, row := zoneCoords(mid.X, mid.Y)
+		cm.Zones[row*cm.ZoneCols+col].Crosswalks = append(cm.Zones[row*cm.ZoneCols+col].Crosswalks, seg)
+	}
+}
+
+// ZoneAt returns the spatial zone containing world position (x, y).
+func (cm *CityMap) ZoneAt(x, y float64) *CityZone {
+	if len(cm.Zones) == 0 || cm.ZoneSize <= 0 {
+		return nil
+	}
+	col := int(math.Floor((x - cm.Min.X) / cm.ZoneSize))
+	row := int(math.Floor((y - cm.Min.Y) / cm.ZoneSize))
+	if col < 0 || col >= cm.ZoneCols || row < 0 || row >= cm.ZoneRows {
+		return nil
+	}
+	return &cm.Zones[row*cm.ZoneCols+col]
+}
+
 // InsideAnyBuilding reports whether point p lies inside or within margin meters of any building.
+// Uses the O(1) spatial zone index when margin <= 6m.
 func (cm *CityMap) InsideAnyBuilding(p ntactor.Vec3, margin float64) bool {
+	margin = math.Max(0, margin)
+	if margin <= 6.0 {
+		z := cm.ZoneAt(p.X, p.Y)
+		if z == nil {
+			return false
+		}
+		cp := city.Vec3{X: p.X, Y: p.Y, Z: p.Z}
+		for _, b := range z.ColliderBuildings {
+			if p.X < b.MinX-margin || p.X > b.MaxX+margin || p.Y < b.MinY-margin || p.Y > b.MaxY+margin {
+				continue
+			}
+			if buildingContainsWithMargin(b, cp, margin) {
+				return true
+			}
+		}
+		return false
+	}
 	return cm.Scene.InsideBuilding(city.Vec3{X: p.X, Y: p.Y, Z: p.Z}, margin)
+}
+
+func buildingContainsWithMargin(b BuildingVolume, p city.Vec3, margin float64) bool {
+	in := false
+	ring := b.Footprint
+	for i, a := range ring {
+		c := ring[(i+1)%len(ring)]
+		if (a.Y > p.Y) != (c.Y > p.Y) && p.X < (c.X-a.X)*(p.Y-a.Y)/(c.Y-a.Y)+a.X {
+			in = !in
+		}
+		if margin > 0 {
+			dx, dy := c.X-a.X, c.Y-a.Y
+			t := 0.0
+			if l := dx*dx + dy*dy; l > 0 {
+				t = max(0, min(1, ((p.X-a.X)*dx+(p.Y-a.Y)*dy)/l))
+			}
+			if math.Hypot(p.X-a.X-t*dx, p.Y-a.Y-t*dy) <= margin {
+				return true
+			}
+		}
+	}
+	return in
 }
 
 func (cm *CityMap) DistanceToRoad(p ntactor.Vec3) float64 {
 	best := math.Inf(1)
+	if z := cm.ZoneAt(p.X, p.Y); z != nil && len(z.ColliderRoads) > 0 {
+		for _, seg := range z.ColliderRoads {
+			d := pointToSegmentDist(p, seg.A, seg.B) - seg.Width*0.5
+			if d < best {
+				best = d
+			}
+		}
+		if best <= 12.0 {
+			return best
+		}
+	}
 	for _, seg := range cm.RoadSegs {
 		d := pointToSegmentDist(p, seg.A, seg.B) - seg.Width*0.5
 		if d < best {
@@ -305,9 +524,11 @@ func (cm *CityMap) DistanceToRoad(p ntactor.Vec3) float64 {
 func (cm *CityMap) discoverVendorSpotsAndLandmarks() {
 	// Collect candidate sidewalk points that are clear of buildings and roadbeds.
 	var candidates []ntactor.Vec3
-	for _, sw := range cm.Sidewalks {
+	stride := max(1, len(cm.Sidewalks)/1600)
+	for i := 0; i < len(cm.Sidewalks); i += stride {
+		sw := cm.Sidewalks[i]
 		mid := sw.A.Add(sw.B).Scale(0.5)
-		if math.Abs(mid.X) > cm.HalfExtent-14 || math.Abs(mid.Y) > cm.HalfExtent-14 {
+		if mid.X < cm.Min.X+14 || mid.X > cm.Max.X-14 || mid.Y < cm.Min.Y+14 || mid.Y > cm.Max.Y-14 {
 			continue
 		}
 		if cm.InsideAnyBuilding(mid, 2.2) {
@@ -321,8 +542,11 @@ func (cm *CityMap) discoverVendorSpotsAndLandmarks() {
 	}
 
 	// Select well-spaced vendor locations across the central avenues and cross-streets.
-	const desiredVendors = 5
-	minVendorSpacing := math.Max(36.0, cm.HalfExtent*0.28)
+	desiredVendors := 5
+	if cm.HalfExtent > 500 {
+		desiredVendors = 10
+	}
+	minVendorSpacing := math.Min(180.0, math.Max(36.0, cm.HalfExtent*0.28))
 	maxVendorRadius := math.Max(75.0, cm.HalfExtent*0.65)
 	for _, cand := range candidates {
 		if len(cm.VendorSpots) >= desiredVendors {
@@ -344,7 +568,7 @@ func (cm *CityMap) discoverVendorSpotsAndLandmarks() {
 	}
 
 	// Select well-spaced pedestrian landmarks across all blocks.
-	minLandmarkSpacing := math.Max(18.0, cm.HalfExtent*0.09)
+	minLandmarkSpacing := math.Min(42.0, math.Max(18.0, cm.HalfExtent*0.09))
 	for _, cand := range candidates {
 		tooClose := false
 		for _, existing := range cm.Landmarks {

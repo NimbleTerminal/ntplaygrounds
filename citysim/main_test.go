@@ -25,6 +25,12 @@ func TestCityMapAndNavRules(t *testing.T) {
 	if len(cm.VendorSpots) == 0 {
 		t.Fatal("expected discovered vendor spots")
 	}
+	if len(cm.Zones) < 4 {
+		t.Fatalf("expected >=4 spatial zones in bundled city, got %d", len(cm.Zones))
+	}
+	if cm.ZoneAt(0, 0) == nil {
+		t.Fatal("expected ZoneAt(0,0) to resolve center zone")
+	}
 
 	nav := BuildCityNav(cm)
 	if nav.RoadGraph.NodeCount() < 50 {

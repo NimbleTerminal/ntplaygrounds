@@ -231,8 +231,8 @@ func (s *CitySim) spawnPedestrian(idx int) {
 		LastProgressPos: start,
 	}
 
-	eventRange := math.Max(110.0, s.Map.HalfExtent*0.75)
-	vendorRange := math.Max(130.0, s.Map.HalfExtent*0.75)
+	eventRange := math.Min(240.0, math.Max(110.0, s.Map.HalfExtent*0.75))
+	vendorRange := math.Min(260.0, math.Max(130.0, s.Map.HalfExtent*0.75))
 
 	util := ntactor.UtilitySelector(
 		// Option 1: Rush to a user-dropped street event beacon if one is nearby.
@@ -385,11 +385,11 @@ func (s *CitySim) spawnPedestrian(idx int) {
 				st.Urgent = false
 				if follow.Completed() || len(follow.Path) == 0 {
 					arng := w.ActorRNG(self.ID)
-					for tries := 0; tries < 12; tries++ {
+					for tries := 0; tries < 24; tries++ {
 						goal := s.Map.Landmarks[arng.Intn(len(s.Map.Landmarks))]
 						d := goal.Dist(self.Position)
-						// Prefer 1-2 block strolls (22m..145m) so pathfinding is snappy and organic.
-						if d < 22.0 || (tries < 8 && d > 145.0) {
+						// Prefer 1-2 block strolls (22m..165m) so pathfinding is snappy and organic.
+						if d < 22.0 || d > 165.0 {
 							continue
 						}
 						if path, ok := s.Nav.PlanPedestrianPath(self.Position, goal, false); ok {

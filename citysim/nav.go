@@ -6,6 +6,7 @@ import (
 	"math"
 
 	"nimbleterminal.dev/ntactor"
+	"nimbleterminal.dev/ntmaps/city"
 )
 
 // SurfaceKind describes the ground surface of a navigation grid cell.
@@ -47,30 +48,13 @@ type CityNav struct {
 	surfaces            []SurfaceKind
 }
 
-type boundedSeg struct {
-	seg                    PathSegment
-	minX, minY, maxX, maxY float64
-}
-
-func makeBoundedSegs(segs []PathSegment, scale float64) []boundedSeg {
-	out := make([]boundedSeg, len(segs))
-	for i, s := range segs {
-		r := s.Width*scale + 0.1
-		out[i] = boundedSeg{
-			seg:  s,
-			minX: math.Min(s.A.X, s.B.X) - r,
-			minY: math.Min(s.A.Y, s.B.Y) - r,
-			maxX: math.Max(s.A.X, s.B.X) + r,
-			maxY: math.Max(s.A.Y, s.B.Y) + r,
-		}
-	}
-	return out
-}
-
 // BuildCityNav constructs the vehicle road graph and pedestrian navigation grids from cm.
 func BuildCityNav(cm *CityMap) *CityNav {
 	cellSize := 1.25
-	if cm.HalfExtent > 160 {
+	switch {
+	case cm.HalfExtent > 800:
+		cellSize = 2.5
+	case cm.HalfExtent > 160:
 		cellSize = 1.6
 	}
 	width := int(math.Ceil((cm.Max.X - cm.Min.X) / cellSize))
@@ -81,79 +65,64 @@ func BuildCityNav(cm *CityMap) *CityNav {
 	urgent := ntactor.NewGridMap(width, height, cellSize, origin)
 	surfaces := make([]SurfaceKind, width*height)
 
-	cwBounds := makeBoundedSegs(cm.Crosswalks, 0.65)
-	rdBounds := makeBoundedSegs(cm.RoadSegs, 0.50)
-	swBounds := makeBoundedSegs(cm.Sidewalks, 0.60)
-
+	// 1. Default all cells to Plaza.
 	for cy := 0; cy < height; cy++ {
 		for cx := 0; cx < width; cx++ {
-			pos := careful.CellToWorld(cx, cy)
-			idx := cy*width + cx
+			careful.SetCost(cx, cy, 2.2)
+			urgent.SetCost(cx, cy, 1.4)
+		}
+	}
 
-			if cm.InsideAnyBuilding(pos, 0.55) {
-				surfaces[idx] = SurfaceBuilding
-				careful.SetWall(cx, cy, true)
-				urgent.SetWall(cx, cy, true)
-				continue
+	cellRange := func(minX, minY, maxX, maxY float64) (x0, y0, x1, y1 int) {
+		x0 = max(0, int(math.Floor((minX-origin.X)/cellSize)))
+		y0 = max(0, int(math.Floor((minY-origin.Y)/cellSize)))
+		x1 = min(width-1, int(math.Ceil((maxX-origin.X)/cellSize)))
+		y1 = min(height-1, int(math.Ceil((maxY-origin.Y)/cellSize)))
+		return x0, y0, x1, y1
+	}
+
+	rasterizeSegs := func(segs []PathSegment, scale float64, surf SurfaceKind, carefulCost, urgentCost float64) {
+		for _, s := range segs {
+			rad := s.Width * scale
+			x0, y0, x1, y1 := cellRange(
+				math.Min(s.A.X, s.B.X)-rad,
+				math.Min(s.A.Y, s.B.Y)-rad,
+				math.Max(s.A.X, s.B.X)+rad,
+				math.Max(s.A.Y, s.B.Y)+rad,
+			)
+			for cy := y0; cy <= y1; cy++ {
+				for cx := x0; cx <= x1; cx++ {
+					pos := careful.CellToWorld(cx, cy)
+					if pointToSegmentDist(pos, s.A, s.B) <= rad {
+						surfaces[cy*width+cx] = surf
+						careful.SetCost(cx, cy, carefulCost)
+						urgent.SetCost(cx, cy, urgentCost)
+					}
+				}
 			}
+		}
+	}
 
-			// Determine surface priority: Crosswalk > Sidewalk (if outside road core) > Road > Plaza
-			onCrosswalk := false
-			for _, b := range cwBounds {
-				if pos.X < b.minX || pos.X > b.maxX || pos.Y < b.minY || pos.Y > b.maxY {
+	// 2. Rasterize surfaces in ascending priority: Sidewalk -> Road -> Crosswalk -> Building.
+	rasterizeSegs(cm.Sidewalks, 0.60, SurfaceSidewalk, 1.0, 1.0)
+	rasterizeSegs(cm.RoadSegs, 0.50, SurfaceRoad, 9.5, 1.65)
+	rasterizeSegs(cm.Crosswalks, 0.65, SurfaceCrosswalk, 1.25, 1.15)
+
+	const bldgMargin = 0.55
+	for _, b := range cm.Scene.Buildings {
+		x0, y0, x1, y1 := cellRange(b.Min.X-bldgMargin, b.Min.Y-bldgMargin, b.Max.X+bldgMargin, b.Max.Y+bldgMargin)
+		for cy := y0; cy <= y1; cy++ {
+			for cx := x0; cx <= x1; cx++ {
+				idx := cy*width + cx
+				if surfaces[idx] == SurfaceBuilding {
 					continue
 				}
-				if pointToSegmentDist(pos, b.seg.A, b.seg.B) <= b.seg.Width*0.65 {
-					onCrosswalk = true
-					break
+				pos := careful.CellToWorld(cx, cy)
+				if volumeContainsWithMargin(b, city.Vec3{X: pos.X, Y: pos.Y}, bldgMargin) {
+					surfaces[idx] = SurfaceBuilding
+					careful.SetWall(cx, cy, true)
+					urgent.SetWall(cx, cy, true)
 				}
-			}
-
-			onRoad := false
-			if !onCrosswalk {
-				for _, b := range rdBounds {
-					if pos.X < b.minX || pos.X > b.maxX || pos.Y < b.minY || pos.Y > b.maxY {
-						continue
-					}
-					if pointToSegmentDist(pos, b.seg.A, b.seg.B) <= b.seg.Width*0.50 {
-						onRoad = true
-						break
-					}
-				}
-			}
-
-			onSidewalk := false
-			if !onCrosswalk && !onRoad {
-				for _, b := range swBounds {
-					if pos.X < b.minX || pos.X > b.maxX || pos.Y < b.minY || pos.Y > b.maxY {
-						continue
-					}
-					if pointToSegmentDist(pos, b.seg.A, b.seg.B) <= b.seg.Width*0.60 {
-						onSidewalk = true
-						break
-					}
-				}
-			}
-
-			switch {
-			case onCrosswalk:
-				surfaces[idx] = SurfaceCrosswalk
-				careful.SetCost(cx, cy, 1.25)
-				urgent.SetCost(cx, cy, 1.15)
-			case onRoad:
-				surfaces[idx] = SurfaceRoad
-				// Careful pedestrians strongly avoid stepping into roadbeds unless at a crosswalk;
-				// urgent pedestrians treat roads as a viable shortcut (jaywalking).
-				careful.SetCost(cx, cy, 9.5)
-				urgent.SetCost(cx, cy, 1.65)
-			case onSidewalk:
-				surfaces[idx] = SurfaceSidewalk
-				careful.SetCost(cx, cy, 1.0)
-				urgent.SetCost(cx, cy, 1.0)
-			default:
-				surfaces[idx] = SurfacePlaza
-				careful.SetCost(cx, cy, 2.2)
-				urgent.SetCost(cx, cy, 1.4)
 			}
 		}
 	}
@@ -169,6 +138,24 @@ func BuildCityNav(cm *CityMap) *CityNav {
 		UrgentGrid:          urgent,
 		surfaces:            surfaces,
 	}
+}
+
+func volumeContainsWithMargin(b city.Volume, p city.Vec3, margin float64) bool {
+	if city.PolygonContains(b.Footprint, p) {
+		return true
+	}
+	for i, a := range b.Footprint {
+		c := b.Footprint[(i+1)%len(b.Footprint)]
+		dx, dy := c.X-a.X, c.Y-a.Y
+		t := 0.0
+		if l := dx*dx + dy*dy; l > 0 {
+			t = max(0, min(1, ((p.X-a.X)*dx+(p.Y-a.Y)*dy)/l))
+		}
+		if math.Hypot(p.X-a.X-t*dx, p.Y-a.Y-t*dy) <= margin {
+			return true
+		}
+	}
+	return false
 }
 
 // SurfaceAt returns the surface classification at world position pos.

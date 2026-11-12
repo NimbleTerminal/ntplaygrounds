@@ -86,6 +86,11 @@ tasks:
     cmds:
       - go -C citysim run -mod=readonly . -fetch-osm neighborhood.json -lat 40.7415 -lon -73.9892 -radius 280 {{.CLI_ARGS}}
 
+  sample-midtown:
+    desc: 'Fetch and compact Midtown Manhattan (14th-59th St, 8th/9th-1st/2nd Ave) via Overpass into citysim/midtown.json'
+    cmds:
+      - go -C citysim run -mod=readonly . -fetch-osm midtown.json -overpass -south 40.7350 -west -74.0000 -north 40.7650 -east -73.9700 {{.CLI_ARGS}}
+
   build-wasm:
     desc: 'Compile all interactive demo WASM binaries into web/demos/'
     cmds:
