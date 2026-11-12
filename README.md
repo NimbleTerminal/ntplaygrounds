@@ -29,6 +29,14 @@ task serve-wasm-site
 # Open http://localhost:8000/web/
 ```
 
+To sample and compact a new OpenStreetMap neighborhood extract into [`citysim/neighborhood.json`](./citysim/neighborhood.json):
+
+```sh
+task sample-osm
+# or customize center coordinates and half-extent radius (in meters):
+go -C citysim run . -fetch-osm neighborhood.json -lat 40.7415 -lon -73.9892 -radius 280
+```
+
 ## License
 
 Code in this repository is released under the [MIT License](./LICENSE) — Copyright (c) 2026 Neomantra Corp.

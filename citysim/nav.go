@@ -37,16 +37,42 @@ func (s SurfaceKind) String() string {
 // CityNav holds both the road waypoint graph for vehicles and the dual-policy
 // weighted cost grids for pedestrians.
 type CityNav struct {
-	RoadGraph   *ntactor.WaypointGraph
-	RoadNodes   []ntactor.NodeID
-	CarefulGrid *ntactor.GridMap
-	UrgentGrid  *ntactor.GridMap
-	surfaces    []SurfaceKind
+	RoadGraph           *ntactor.WaypointGraph
+	RoadNodes           []ntactor.NodeID
+	EntryNodes          []ntactor.NodeID
+	PerimeterEntryNodes []ntactor.NodeID
+	OutNeighbors        map[ntactor.NodeID][]ntactor.NodeID
+	CarefulGrid         *ntactor.GridMap
+	UrgentGrid          *ntactor.GridMap
+	surfaces            []SurfaceKind
+}
+
+type boundedSeg struct {
+	seg                    PathSegment
+	minX, minY, maxX, maxY float64
+}
+
+func makeBoundedSegs(segs []PathSegment, scale float64) []boundedSeg {
+	out := make([]boundedSeg, len(segs))
+	for i, s := range segs {
+		r := s.Width*scale + 0.1
+		out[i] = boundedSeg{
+			seg:  s,
+			minX: math.Min(s.A.X, s.B.X) - r,
+			minY: math.Min(s.A.Y, s.B.Y) - r,
+			maxX: math.Max(s.A.X, s.B.X) + r,
+			maxY: math.Max(s.A.Y, s.B.Y) + r,
+		}
+	}
+	return out
 }
 
 // BuildCityNav constructs the vehicle road graph and pedestrian navigation grids from cm.
 func BuildCityNav(cm *CityMap) *CityNav {
-	const cellSize = 1.25
+	cellSize := 1.25
+	if cm.HalfExtent > 160 {
+		cellSize = 1.6
+	}
 	width := int(math.Ceil((cm.Max.X - cm.Min.X) / cellSize))
 	height := int(math.Ceil((cm.Max.Y - cm.Min.Y) / cellSize))
 	origin := ntactor.Vec3{X: cm.Min.X, Y: cm.Min.Y, Z: 0}
@@ -54,6 +80,10 @@ func BuildCityNav(cm *CityMap) *CityNav {
 	careful := ntactor.NewGridMap(width, height, cellSize, origin)
 	urgent := ntactor.NewGridMap(width, height, cellSize, origin)
 	surfaces := make([]SurfaceKind, width*height)
+
+	cwBounds := makeBoundedSegs(cm.Crosswalks, 0.65)
+	rdBounds := makeBoundedSegs(cm.RoadSegs, 0.50)
+	swBounds := makeBoundedSegs(cm.Sidewalks, 0.60)
 
 	for cy := 0; cy < height; cy++ {
 		for cx := 0; cx < width; cx++ {
@@ -69,26 +99,39 @@ func BuildCityNav(cm *CityMap) *CityNav {
 
 			// Determine surface priority: Crosswalk > Sidewalk (if outside road core) > Road > Plaza
 			onCrosswalk := false
-			for _, cw := range cm.Crosswalks {
-				if pointToSegmentDist(pos, cw.A, cw.B) <= cw.Width*0.65 {
+			for _, b := range cwBounds {
+				if pos.X < b.minX || pos.X > b.maxX || pos.Y < b.minY || pos.Y > b.maxY {
+					continue
+				}
+				if pointToSegmentDist(pos, b.seg.A, b.seg.B) <= b.seg.Width*0.65 {
 					onCrosswalk = true
 					break
 				}
 			}
 
 			onRoad := false
-			for _, rd := range cm.RoadSegs {
-				if pointToSegmentDist(pos, rd.A, rd.B) <= rd.Width*0.5 {
-					onRoad = true
-					break
+			if !onCrosswalk {
+				for _, b := range rdBounds {
+					if pos.X < b.minX || pos.X > b.maxX || pos.Y < b.minY || pos.Y > b.maxY {
+						continue
+					}
+					if pointToSegmentDist(pos, b.seg.A, b.seg.B) <= b.seg.Width*0.50 {
+						onRoad = true
+						break
+					}
 				}
 			}
 
 			onSidewalk := false
-			for _, sw := range cm.Sidewalks {
-				if pointToSegmentDist(pos, sw.A, sw.B) <= sw.Width*0.6 {
-					onSidewalk = true
-					break
+			if !onCrosswalk && !onRoad {
+				for _, b := range swBounds {
+					if pos.X < b.minX || pos.X > b.maxX || pos.Y < b.minY || pos.Y > b.maxY {
+						continue
+					}
+					if pointToSegmentDist(pos, b.seg.A, b.seg.B) <= b.seg.Width*0.60 {
+						onSidewalk = true
+						break
+					}
 				}
 			}
 
@@ -115,13 +158,16 @@ func BuildCityNav(cm *CityMap) *CityNav {
 		}
 	}
 
-	roadGraph, roadNodes := buildRoadWaypointGraph(cm, careful)
+	roadGraph, roadNodes, entryNodes, perimEntries, outNeighbors := buildRoadWaypointGraph(cm, careful)
 	return &CityNav{
-		RoadGraph:   roadGraph,
-		RoadNodes:   roadNodes,
-		CarefulGrid: careful,
-		UrgentGrid:  urgent,
-		surfaces:    surfaces,
+		RoadGraph:           roadGraph,
+		RoadNodes:           roadNodes,
+		EntryNodes:          entryNodes,
+		PerimeterEntryNodes: perimEntries,
+		OutNeighbors:        outNeighbors,
+		CarefulGrid:         careful,
+		UrgentGrid:          urgent,
+		surfaces:            surfaces,
 	}
 }
 
@@ -232,14 +278,25 @@ func canStraightStepCareful(a, b ntactor.Vec3, nav *CityNav) bool {
 	return true
 }
 
-func buildRoadWaypointGraph(cm *CityMap, grid *ntactor.GridMap) (*ntactor.WaypointGraph, []ntactor.NodeID) {
+func buildRoadWaypointGraph(cm *CityMap, grid *ntactor.GridMap) (
+	*ntactor.WaypointGraph,
+	[]ntactor.NodeID,
+	[]ntactor.NodeID,
+	[]ntactor.NodeID,
+	map[ntactor.NodeID][]ntactor.NodeID,
+) {
 	g := ntactor.NewWaypointGraph()
 	osmToGraph := make(map[int64]ntactor.NodeID)
 	var allNodes []ntactor.NodeID
 
 	addOrGetNode := func(osmID int64, pos ntactor.Vec3) (ntactor.NodeID, bool) {
-		if id, ok := osmToGraph[osmID]; ok {
-			return id, true
+		if osmID != 0 {
+			if id, ok := osmToGraph[osmID]; ok {
+				return id, true
+			}
+		}
+		if pos.X < cm.Min.X+4 || pos.X > cm.Max.X-4 || pos.Y < cm.Min.Y+4 || pos.Y > cm.Max.Y-4 {
+			return ntactor.InvalidNodeID, false
 		}
 		cx, cy, ok := grid.WorldToCell(pos)
 		if !ok || grid.IsWall(cx, cy) {
@@ -248,18 +305,32 @@ func buildRoadWaypointGraph(cm *CityMap, grid *ntactor.GridMap) (*ntactor.Waypoi
 		// Merge with existing graph node if within 2.5m (intersection weld).
 		for _, existing := range allNodes {
 			if g.Position(existing).Dist(pos) <= 2.5 {
-				osmToGraph[osmID] = existing
+				if osmID != 0 {
+					osmToGraph[osmID] = existing
+				}
 				return existing, true
 			}
 		}
 		id := g.AddNode(ntactor.Vec3{X: pos.X, Y: pos.Y, Z: 0.1})
-		osmToGraph[osmID] = id
+		if osmID != 0 {
+			osmToGraph[osmID] = id
+		}
 		allNodes = append(allNodes, id)
 		return id, true
 	}
 
-	outDegree := make(map[ntactor.NodeID]int)
+	outNeighbors := make(map[ntactor.NodeID][]ntactor.NodeID)
 	inDegree := make(map[ntactor.NodeID]int)
+	addDirected := func(u, v ntactor.NodeID, costMult float64) {
+		for _, nb := range outNeighbors[u] {
+			if nb == v {
+				return
+			}
+		}
+		g.AddEdge(u, v, costMult)
+		outNeighbors[u] = append(outNeighbors[u], v)
+		inDegree[v]++
+	}
 
 	for _, way := range cm.RoadWays {
 		if len(way.Points) < 2 {
@@ -277,38 +348,30 @@ func buildRoadWaypointGraph(cm *CityMap, grid *ntactor.GridMap) (*ntactor.Waypoi
 				continue
 			}
 			if way.OneWay {
-				g.AddEdge(u, v, 1.0)
-				// Allow a high-cost turnaround edge so cropped boundary segments are never traps.
-				g.AddEdge(v, u, 4.0)
-				outDegree[u]++
-				inDegree[v]++
-				outDegree[v]++
-				inDegree[u]++
+				addDirected(u, v, 1.0)
 			} else {
-				g.AddBiEdge(u, v, 1.0)
-				outDegree[u]++
-				inDegree[v]++
-				outDegree[v]++
-				inDegree[u]++
+				addDirected(u, v, 1.0)
+				addDirected(v, u, 1.0)
 			}
 		}
 	}
 
-	// Weld nearby road nodes across intersecting ways that didn't share an exact OSM ID,
-	// only when unobstructed by buildings.
-	for i := 0; i < len(allNodes); i++ {
-		for j := i + 1; j < len(allNodes); j++ {
-			u, v := allNodes[i], allNodes[j]
-			pu, pv := g.Position(u), g.Position(v)
-			if pu.Dist(pv) <= 7.5 && grid.HasLineOfSight(pu, pv) {
-				g.AddBiEdge(u, v, 1.2)
-				outDegree[u]++
-				outDegree[v]++
-				inDegree[u]++
-				inDegree[v]++
-			}
+	var entryNodes []ntactor.NodeID
+	var perimEntries []ntactor.NodeID
+	perimThresh := cm.HalfExtent * 0.62
+	for _, n := range allNodes {
+		if len(outNeighbors[n]) == 0 {
+			continue
+		}
+		entryNodes = append(entryNodes, n)
+		p := g.Position(n)
+		if inDegree[n] == 0 || math.Abs(p.X) >= perimThresh || math.Abs(p.Y) >= perimThresh {
+			perimEntries = append(perimEntries, n)
 		}
 	}
+	if len(perimEntries) == 0 {
+		perimEntries = entryNodes
+	}
 
-	return g, allNodes
+	return g, allNodes, entryNodes, perimEntries, outNeighbors
 }

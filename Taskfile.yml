@@ -81,6 +81,11 @@ tasks:
     cmds:
       - go -C citysim run -mod=readonly . {{.CLI_ARGS}}
 
+  sample-osm:
+    desc: 'Fetch and compact an OpenStreetMap neighborhood into citysim/neighborhood.json'
+    cmds:
+      - go -C citysim run -mod=readonly . -fetch-osm neighborhood.json -lat 40.7415 -lon -73.9892 -radius 280 {{.CLI_ARGS}}
+
   build-wasm:
     desc: 'Compile all interactive demo WASM binaries into web/demos/'
     cmds:

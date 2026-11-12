@@ -16,12 +16,32 @@ go run .
 ### Flags
 
 - `-seed <uint>`: Deterministic simulation seed (default `42`)
-- `-radius <meters>`: Neighborhood half-extent in meters (default `115`)
+- `-map <file.json>`: Optional path to an OpenStreetMap JSON file (defaults to embedded `neighborhood.json`)
+- `-radius <meters>`: Optional city crop half-extent in meters (`0` uses the full map bounds)
+- `-fetch-osm <file.json>`: Fetch & compact OpenStreetMap JSON via `ntmaps/city` and exit
+- `-overpass`: Use Overpass QL for `-fetch-osm` (auto-enabled when bounds exceed 1.5 km)
+- `-lat <deg>` / `-lon <deg>`: Center coordinates for `-fetch-osm` when using `-radius`
+- `-south <deg>` / `-west <deg>` / `-north <deg>` / `-east <deg>`: Explicit WGS84 bounding box for `-fetch-osm`
 - `-cam <orbit|chase|pov>`: Initial camera mode
 - `-role <pedestrian|car|motorcycle|vendor>`: Initial tracked actor role
 - `-renderer <gpu|software>`: Rendering backend
 - `-snapshot <file.png>`: Render a `1280x720` PNG after `-steps` ticks and exit
 - `-headless`: Run `-steps` ticks headlessly and print simulation telemetry
+
+### Sampling a New Neighborhood or District
+
+Using `nimbleterminal.dev/ntmaps/city`, you can sample either by center + radius (OSM v0.6 Map API up to 750m radius, or Overpass for larger radii):
+
+```sh
+go run . -fetch-osm neighborhood.json -lat 40.7415 -lon -73.9892 -radius 280
+```
+
+Or sample an explicit bounding box (such as Midtown Manhattan from 14th St to 59th St) via Overpass and `city.CompactJSON`:
+
+```sh
+go run . -fetch-osm midtown.json -overpass -south 40.7350 -west -74.0000 -north 40.7650 -east -73.9700
+go run . -map midtown.json -radius 400
+```
 
 ### Controls
 

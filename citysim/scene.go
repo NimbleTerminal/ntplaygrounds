@@ -11,6 +11,7 @@ import (
 	"nimbleterminal.dev/nt3d"
 	nt3dmath "nimbleterminal.dev/nt3d/math"
 	"nimbleterminal.dev/ntactor"
+	"nimbleterminal.dev/ntmaps/city"
 )
 
 // CameraMode controls how the 3D camera tracks the city or a selected actor.
@@ -208,18 +209,24 @@ func (a *CitySceneAdapter) buildStaticCity(cm *CityMap) error {
 		}
 	}
 
-	// Extruded buildings painted deterministically by ID hash.
+	// Extruded buildings painted deterministically by ID hash and batched into a single mesh.
+	var mergedBuildings nt3d.Geometry
 	for _, b := range cm.Buildings {
 		h := fnv.New32a()
 		_, _ = h.Write([]byte(b.ID))
 		col := buildingPalette[h.Sum32()%uint32(len(buildingPalette))]
-		geo := b.Geometry
-		paintGeometry(&geo, col)
-		id, err := a.scene.Add(a.buildingsNode, "building "+b.ID)
-		if err != nil {
-			return err
+		base := uint32(len(mergedBuildings.Vertices))
+		for _, v := range b.Geometry.Vertices {
+			v.Color = col
+			mergedBuildings.Vertices = append(mergedBuildings.Vertices, v)
 		}
-		if err := a.scene.SetNodeGeometry(id, geo); err != nil {
+		for _, idx := range b.Geometry.Indices {
+			mergedBuildings.Indices = append(mergedBuildings.Indices, base+idx)
+		}
+	}
+	if len(mergedBuildings.Vertices) > 0 {
+		mergedBuildings.Bounds = nt3d.GeometryBounds(mergedBuildings)
+		if err := a.scene.SetNodeGeometry(a.buildingsNode, mergedBuildings); err != nil {
 			return err
 		}
 	}
@@ -227,11 +234,29 @@ func (a *CitySceneAdapter) buildStaticCity(cm *CityMap) error {
 	return nil
 }
 
-// ApplyStyle updates the outline rendering styles on the scene.
+func (a *CitySceneAdapter) toonStyle(rim float32) nt3d.ToonStyle {
+	if !a.ToonOn {
+		return nt3d.ToonStyle{}
+	}
+	return nt3d.ToonStyle{
+		Bands:    3,
+		Softness: 0.08,
+		Shade:    cityShadeColor,
+		Rim:      rim,
+	}
+}
+
+// ApplyStyle updates the cel-shading (toon) and outline/crease styles on the scene.
 func (a *CitySceneAdapter) ApplyStyle() error {
+	if err := a.scene.SetToon(nt3d.Root, a.toonStyle(0)); err != nil {
+		return err
+	}
+	if err := a.scene.SetToon(a.actorsGroup, a.toonStyle(0.28)); err != nil {
+		return err
+	}
 	var ink nt3d.OutlineStyle
 	if a.OutlinesOn {
-		ink = nt3d.OutlineStyle{Width: 2, Color: cityInkColor}
+		ink = nt3d.OutlineStyle{Width: 2, Color: cityInkColor, Crease: 30}
 	}
 	for _, id := range []nt3d.NodeID{a.buildingsNode, a.actorsGroup} {
 		if err := a.scene.SetOutline(id, ink); err != nil {
@@ -261,12 +286,14 @@ func (a *CitySceneAdapter) Sync(sim *CitySim, selectedID ntactor.ActorID, hideMa
 				continue
 			}
 			_ = a.scene.SetNodeGeometry(node, geo)
+			_ = a.scene.SetToon(node, a.toonStyle(0.28))
 			a.actorNodes[act.ID] = node
 			a.nodeToActor[node] = act.ID
 			a.actorVariant[act.ID] = variant
 		} else if a.actorVariant[act.ID] != variant {
 			geo := a.geometryForVariant(variant, st)
 			_ = a.scene.SetNodeGeometry(node, geo)
+			_ = a.scene.SetToon(node, a.toonStyle(0.28))
 			a.actorVariant[act.ID] = variant
 		}
 
@@ -445,9 +472,10 @@ func ComputeActorCamera(base nt3d.Camera, act *ntactor.Actor, mode CameraMode, y
 		horizFwd := nt3dmath.Vec3{X: float32(math.Cos(yaw)), Y: float32(math.Sin(yaw)), Z: 0}
 		eye := pos.Sub(horizFwd.Scale(chaseDist)).Add(nt3dmath.Vec3{Z: chaseHeight})
 		target := pos.Add(horizFwd.Scale(8.0)).Add(nt3dmath.Vec3{Z: 1.8})
-		cam = cam.LookAt(eye, target)
-		cam.Near = 0.4
-		cam.Far = 450
+		cam = cam.LookDirection(eye, target.Sub(eye))
+		cam.YFOV = 62 * math.Pi / 180
+		cam.Near = 0.8
+		cam.Far = 2500
 		return cam
 	}
 
@@ -470,10 +498,10 @@ func ComputeActorCamera(base nt3d.Camera, act *ntactor.Actor, mode CameraMode, y
 	}
 	bodyFwd := nt3dmath.Vec3{X: float32(math.Cos(heading)), Y: float32(math.Sin(heading)), Z: 0}
 	eye := pos.Add(bodyFwd.Scale(forwardClearance)).Add(nt3dmath.Vec3{Z: eyeHeight})
-	target := eye.Add(fwd.Scale(24.0))
-	cam = cam.LookAt(eye, target)
-	cam.Near = 0.25
-	cam.Far = 450
+	cam = cam.LookDirection(eye, fwd)
+	cam.YFOV = 68 * math.Pi / 180
+	cam.Near = 0.5
+	cam.Far = 2500
 	return cam
 }
 
@@ -723,45 +751,43 @@ func buildQuadGeometry(minX, minY, maxX, maxY, z float32, c color.RGBA) nt3d.Geo
 }
 
 func buildSegmentRibbons(segs []PathSegment, z float32, c color.RGBA) nt3d.Geometry {
-	var g nt3d.Geometry
-	up := nt3dmath.Vec3{Z: 1}
+	var merged city.Mesh
+	byWidth := make(map[float64][][]city.Vec3)
+	var widths []float64
 	for _, seg := range segs {
-		a := nt3dmath.Vec3{X: float32(seg.A.X), Y: float32(seg.A.Y)}
-		b := nt3dmath.Vec3{X: float32(seg.B.X), Y: float32(seg.B.Y)}
-		w := float32(seg.Width)
+		w := seg.Width
 		if w <= 0 {
 			w = 3.0
 		}
-		along := b.Sub(a)
-		l := float32(math.Hypot(float64(along.X), float64(along.Y)))
+		dx := seg.B.X - seg.A.X
+		dy := seg.B.Y - seg.A.Y
+		l := math.Hypot(dx, dy)
 		if l <= 1e-4 {
 			continue
 		}
-		along = along.Scale((w * 0.5) / l)
-		left := nt3dmath.Vec3{X: -along.Y, Y: along.X}
-		p0 := a.Sub(along).Sub(left)
-		p1 := b.Add(along).Sub(left)
-		p2 := b.Add(along).Add(left)
-		p3 := a.Sub(along).Add(left)
-
-		base := uint32(len(g.Vertices))
-		for _, p := range []nt3dmath.Vec3{p0, p1, p2, p3} {
-			p.Z = z
-			g.Vertices = append(g.Vertices, nt3d.Vertex{Position: p, Normal: up, Color: c})
+		// Extend endpoints slightly by w*0.5 so road/sidewalk corners overlap cleanly.
+		extX := dx * (w * 0.5) / l
+		extY := dy * (w * 0.5) / l
+		if _, ok := byWidth[w]; !ok {
+			widths = append(widths, w)
 		}
-		g.Indices = append(g.Indices, base, base+1, base+2, base, base+2, base+3)
+		byWidth[w] = append(byWidth[w], []city.Vec3{
+			{X: seg.A.X - extX, Y: seg.A.Y - extY, Z: 0},
+			{X: seg.B.X + extX, Y: seg.B.Y + extY, Z: 0},
+		})
 	}
-	g.Bounds = nt3d.GeometryBounds(g)
-	return g
+	for _, w := range widths {
+		m := city.BuildRibbonMesh(byWidth[w], w, float64(z), c)
+		base := uint32(len(merged.Vertices))
+		merged.Vertices = append(merged.Vertices, m.Vertices...)
+		for _, idx := range m.Indices {
+			merged.Indices = append(merged.Indices, base+idx)
+		}
+	}
+	return cityMeshToNT3D(merged)
 }
 
 func buildCrosswalkZebras(segs []PathSegment, z float32, c color.RGBA) nt3d.Geometry {
 	// Render crosswalks as crisp bright ribbons slightly above the road surface.
 	return buildSegmentRibbons(segs, z, c)
-}
-
-func paintGeometry(g *nt3d.Geometry, c color.RGBA) {
-	for i := range g.Vertices {
-		g.Vertices[i].Color = c
-	}
 }

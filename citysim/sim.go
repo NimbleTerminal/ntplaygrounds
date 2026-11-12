@@ -27,6 +27,8 @@ var vendorNames = []string{
 	"Madison Halal Cart",
 	"23rd St Tacos",
 	"Plaza Gelato",
+	"6th Ave Waffles",
+	"Union Sq Falafel",
 }
 
 // ActorBrainState holds per-actor simulation metadata, navigation paths, and HUD telemetry.
@@ -42,13 +44,15 @@ type ActorBrainState struct {
 	ColorIdx    int
 	ServedCount int
 
-	// Navigation state
-	Follow      *ntactor.FollowPathBehavior
-	Utility     *ntactor.UtilitySelectorNode
-	RoadNode    ntactor.NodeID
-	GoalNode    ntactor.NodeID
-	GoalPos     ntactor.Vec3
-	TargetActor ntactor.ActorID
+	// Navigation & anti-stuck watchdog state
+	Follow          *ntactor.FollowPathBehavior
+	Utility         *ntactor.UtilitySelectorNode
+	RoadNode        ntactor.NodeID
+	GoalNode        ntactor.NodeID
+	GoalPos         ntactor.Vec3
+	TargetActor     ntactor.ActorID
+	LastProgressPos ntactor.Vec3
+	StuckTimer      float64
 }
 
 // CitySim wraps the city map, navigation layers, and deterministic ntactor.World.
@@ -149,13 +153,17 @@ func (s *CitySim) populateInitialActors() {
 		name := vendorNames[i%len(vendorNames)]
 		s.spawnVendor(spot, name, i)
 	}
-	for i := 0; i < 24; i++ {
+	pedCount, carCount, motoCount := 24, 10, 6
+	if s.Map.HalfExtent > 160 {
+		pedCount, carCount, motoCount = 36, 16, 9
+	}
+	for i := 0; i < pedCount; i++ {
 		s.spawnPedestrian(i)
 	}
-	for i := 0; i < 10; i++ {
+	for i := 0; i < carCount; i++ {
 		s.spawnVehicle(RoleCar, i)
 	}
-	for i := 0; i < 6; i++ {
+	for i := 0; i < motoCount; i++ {
 		s.spawnVehicle(RoleMotorcycle, i)
 	}
 }
@@ -209,18 +217,22 @@ func (s *CitySim) spawnPedestrian(idx int) {
 	follow := &ntactor.FollowPathBehavior{
 		Speed:         3.2,
 		MaxForce:      14.0,
-		ArrivalRadius: 1.4,
+		ArrivalRadius: 1.5,
 	}
 	st := &ActorBrainState{
-		Role:     RolePedestrian,
-		Label:    fmt.Sprintf("Ped #%d", idx+1),
-		Status:   "STROLLING",
-		Surface:  s.Nav.SurfaceAt(start),
-		Craving:  rng.FloatRange(0.15, 0.85),
-		Heading:  rng.FloatRange(-math.Pi, math.Pi),
-		ColorIdx: idx,
-		Follow:   follow,
+		Role:            RolePedestrian,
+		Label:           fmt.Sprintf("Ped #%d", idx+1),
+		Status:          "STROLLING",
+		Surface:         s.Nav.SurfaceAt(start),
+		Craving:         rng.FloatRange(0.15, 0.85),
+		Heading:         rng.FloatRange(-math.Pi, math.Pi),
+		ColorIdx:        idx,
+		Follow:          follow,
+		LastProgressPos: start,
 	}
+
+	eventRange := math.Max(110.0, s.Map.HalfExtent*0.75)
+	vendorRange := math.Max(130.0, s.Map.HalfExtent*0.75)
 
 	util := ntactor.UtilitySelector(
 		// Option 1: Rush to a user-dropped street event beacon if one is nearby.
@@ -231,7 +243,7 @@ func (s *CitySim) spawnPedestrian(idx int) {
 				{
 					Name: "event_proximity",
 					Min:  0,
-					Max:  95,
+					Max:  eventRange,
 					Curve: ntactor.ResponseCurve{
 						Kind:   ntactor.CurveLinear,
 						Invert: true,
@@ -254,6 +266,7 @@ func (s *CitySim) spawnPedestrian(idx int) {
 				st.Urgent = true
 				if self.Position.Dist(b.Position) <= 3.5 {
 					st.Status = "WATCHING EVENT"
+					st.StuckTimer = 0
 					self.Velocity = ntactor.Vec3{}
 					toBeacon := b.Position.Sub(self.Position)
 					if toBeacon.LenSq() > 1e-4 {
@@ -269,6 +282,7 @@ func (s *CitySim) spawnPedestrian(idx int) {
 					follow.SetPath(path)
 					st.TargetActor = b.ID
 					st.GoalPos = b.Position
+					st.StuckTimer = 0
 				}
 				s.stepPedestrianAlongPath(dt, self, st, 4.2)
 				return ntactor.StatusRunning
@@ -292,7 +306,7 @@ func (s *CitySim) spawnPedestrian(idx int) {
 				{
 					Name:  "vendor_distance",
 					Min:   0.0,
-					Max:   110.0,
+					Max:   vendorRange,
 					Curve: ntactor.ResponseCurve{Kind: ntactor.CurveSqrt, Invert: true},
 					Input: func(self *ntactor.Actor, w *ntactor.World) float64 {
 						v := nearestActorByTag(self.Position, w.FindByTag(string(RoleVendor)))
@@ -310,6 +324,7 @@ func (s *CitySim) spawnPedestrian(idx int) {
 				}
 				if st.WaitTimer > 0 {
 					st.WaitTimer -= dt
+					st.StuckTimer = 0
 					st.Status = "BUYING @ " + v.State.(*ActorBrainState).Label
 					self.Velocity = ntactor.Vec3{}
 					toVendor := v.Position.Sub(self.Position)
@@ -326,6 +341,7 @@ func (s *CitySim) spawnPedestrian(idx int) {
 				}
 				if self.Position.Dist(v.Position) <= 2.6 {
 					st.WaitTimer = 2.4
+					st.StuckTimer = 0
 					self.Velocity = ntactor.Vec3{}
 					return ntactor.StatusRunning
 				}
@@ -340,6 +356,7 @@ func (s *CitySim) spawnPedestrian(idx int) {
 					follow.SetPath(path)
 					st.TargetActor = v.ID
 					st.GoalPos = v.Position
+					st.StuckTimer = 0
 				}
 				speed := 3.4
 				if st.Urgent {
@@ -368,14 +385,17 @@ func (s *CitySim) spawnPedestrian(idx int) {
 				st.Urgent = false
 				if follow.Completed() || len(follow.Path) == 0 {
 					arng := w.ActorRNG(self.ID)
-					for tries := 0; tries < 8; tries++ {
+					for tries := 0; tries < 12; tries++ {
 						goal := s.Map.Landmarks[arng.Intn(len(s.Map.Landmarks))]
-						if goal.Dist(self.Position) < 18.0 {
+						d := goal.Dist(self.Position)
+						// Prefer 1-2 block strolls (22m..145m) so pathfinding is snappy and organic.
+						if d < 22.0 || (tries < 8 && d > 145.0) {
 							continue
 						}
 						if path, ok := s.Nav.PlanPedestrianPath(self.Position, goal, false); ok {
 							follow.SetPath(path)
 							st.GoalPos = goal
+							st.StuckTimer = 0
 							break
 						}
 					}
@@ -408,14 +428,30 @@ func (s *CitySim) stepPedestrianAlongPath(dt float64, self *ntactor.Actor, st *A
 		return
 	}
 
+	if self.Position.Dist(st.LastProgressPos) >= 0.55 {
+		st.LastProgressPos = self.Position
+		st.StuckTimer = 0
+	} else {
+		st.StuckTimer += dt
+		if st.StuckTimer > 2.4 {
+			follow.CurrentIndex++
+			if st.StuckTimer > 4.2 || follow.CurrentIndex >= len(follow.Path) {
+				follow.SetPath(nil)
+				st.StuckTimer = 0
+				return
+			}
+		}
+	}
+
 	curSurface := s.Nav.SurfaceAt(self.Position)
 	target := follow.Path[follow.CurrentIndex]
 	toTarget := target.Sub(self.Position)
 	stepCheck := self.Position.Add(toTarget.Normalize().Scale(1.6))
 	nextSurface := s.Nav.SurfaceAt(stepCheck)
 
-	// Curb check: if about to step from sidewalk/plaza into a road, check for oncoming vehicles.
-	if curSurface != SurfaceRoad && (nextSurface == SurfaceRoad || nextSurface == SurfaceCrosswalk) {
+	// Curb check: if about to step from sidewalk/plaza into a road, check for oncoming vehicles
+	// (bounded by StuckTimer so a pedestrian never waits indefinitely at a corner).
+	if st.StuckTimer < 1.8 && curSurface != SurfaceRoad && (nextSurface == SurfaceRoad || nextSurface == SurfaceCrosswalk) {
 		neighbors := s.World.Neighbors(self.ID, 10.5)
 		for _, nb := range neighbors {
 			if nb.Tag != string(RoleCar) && nb.Tag != string(RoleMotorcycle) {
@@ -447,6 +483,13 @@ func (s *CitySim) stepPedestrianAlongPath(dt float64, self *ntactor.Actor, st *A
 		}
 	}
 
+	// Guard against clipping into a building wall cell when pushed by crowd avoidance.
+	if cx, cy, ok := s.Nav.CarefulGrid.WorldToCell(self.Position); !ok || s.Nav.CarefulGrid.IsWall(cx, cy) {
+		if snapped, okSnap := s.Nav.SnapToPassable(self.Position); okSnap {
+			self.Position = snapped
+		}
+	}
+
 	if self.Velocity.LenSq() > 0.04 {
 		st.Heading = math.Atan2(self.Velocity.Y, self.Velocity.X)
 	}
@@ -471,22 +514,33 @@ func (s *CitySim) stepPedestrianAlongPath(dt float64, self *ntactor.Actor, st *A
 }
 
 func (s *CitySim) spawnVehicle(role ActorRole, idx int) {
-	if len(s.Nav.RoadNodes) < 2 {
+	entries := s.Nav.EntryNodes
+	if len(entries) == 0 {
+		entries = s.Nav.RoadNodes
+	}
+	if len(entries) == 0 {
 		return
 	}
 	rng := s.World.RNG()
-	startNode := s.Nav.RoadNodes[(idx*3+rng.Intn(len(s.Nav.RoadNodes)))%len(s.Nav.RoadNodes)]
+	startNode := entries[(idx*5+rng.Intn(len(entries)))%len(entries)]
 	startPos := s.Nav.RoadGraph.Position(startNode)
+	heading := 0.0
+	if outs := s.Nav.OutNeighbors[startNode]; len(outs) > 0 {
+		dir := s.Nav.RoadGraph.Position(outs[0]).Sub(startPos)
+		if dir.LenSq() > 1e-4 {
+			heading = math.Atan2(dir.Y, dir.X)
+		}
+	}
 
-	maxSpeed := 9.2
-	maxForce := 18.0
-	arriveRad := 2.4
+	maxSpeed := 9.5
+	maxForce := 20.0
+	arriveRad := 2.6
 	radius := 1.5
 	labelPrefix := "Car"
 	if role == RoleMotorcycle {
-		maxSpeed = 13.5
-		maxForce = 28.0
-		arriveRad = 1.9
+		maxSpeed = 13.8
+		maxForce = 30.0
+		arriveRad = 2.1
 		radius = 0.9
 		labelPrefix = "Moto"
 	}
@@ -497,14 +551,21 @@ func (s *CitySim) spawnVehicle(role ActorRole, idx int) {
 		ArrivalRadius: arriveRad,
 	}
 	st := &ActorBrainState{
-		Role:     role,
-		Label:    fmt.Sprintf("%s #%d", labelPrefix, idx+1),
-		Status:   "CRUISING",
-		Surface:  SurfaceRoad,
-		ColorIdx: idx,
-		Follow:   follow,
-		RoadNode: startNode,
-		GoalNode: ntactor.InvalidNodeID,
+		Role:            role,
+		Label:           fmt.Sprintf("%s #%d", labelPrefix, idx+1),
+		Status:          "CRUISING",
+		Surface:         SurfaceRoad,
+		Heading:         heading,
+		ColorIdx:        idx,
+		Follow:          follow,
+		RoadNode:        startNode,
+		GoalNode:        ntactor.InvalidNodeID,
+		LastProgressPos: startPos,
+	}
+	_ = s.planVehicleRouteFrom(startNode, st, rng)
+	if len(follow.Path) > 0 {
+		startPos = follow.Path[0]
+		st.LastProgressPos = startPos
 	}
 
 	s.World.Spawn(ntactor.Actor{
@@ -518,36 +579,111 @@ func (s *CitySim) spawnVehicle(role ActorRole, idx int) {
 	})
 }
 
+func (s *CitySim) planVehicleRouteFrom(curNode ntactor.NodeID, st *ActorBrainState, arng *ntactor.RNG) bool {
+	if len(s.Nav.OutNeighbors[curNode]) == 0 || len(s.Nav.RoadNodes) < 2 {
+		return false
+	}
+	g := s.Nav.RoadGraph
+	laneOffset := 1.45
+	if st.Role == RoleMotorcycle {
+		laneOffset = 0.95
+	}
+	minDist := math.Min(45.0, s.Map.HalfExtent*0.35)
+	for tries := 0; tries < 16; tries++ {
+		candGoal := s.Nav.RoadNodes[arng.Intn(len(s.Nav.RoadNodes))]
+		if candGoal == curNode {
+			continue
+		}
+		if tries < 10 && g.Position(candGoal).Dist(g.Position(curNode)) < minDist {
+			continue
+		}
+		rawPath, ok := ntactor.FindPath(g, curNode, candGoal, 0)
+		if !ok || len(rawPath) < 2 {
+			continue
+		}
+		st.Follow.SetPath(s.offsetRightHandLane(rawPath, laneOffset))
+		st.RoadNode = curNode
+		st.GoalNode = candGoal
+		st.GoalPos = rawPath[len(rawPath)-1]
+		st.StuckTimer = 0
+		return true
+	}
+	return false
+}
+
+func (s *CitySim) reenterVehicleAtPerimeter(self *ntactor.Actor, st *ActorBrainState, w *ntactor.World, arng *ntactor.RNG) {
+	pool := s.Nav.PerimeterEntryNodes
+	if len(pool) == 0 {
+		pool = s.Nav.EntryNodes
+	}
+	if len(pool) == 0 {
+		return
+	}
+	g := s.Nav.RoadGraph
+	for tries := 0; tries < 14; tries++ {
+		entry := pool[arng.Intn(len(pool))]
+		pos := g.Position(entry)
+		// Ensure no other vehicle is right on top of this entry node when we circulate in.
+		clear := true
+		for _, act := range w.Actors() {
+			if act.ID == self.ID {
+				continue
+			}
+			if (act.Tag == string(RoleCar) || act.Tag == string(RoleMotorcycle)) && act.Position.Dist(pos) < 7.0 {
+				clear = false
+				break
+			}
+		}
+		if !clear && tries < 10 {
+			continue
+		}
+		if s.planVehicleRouteFrom(entry, st, arng) && len(st.Follow.Path) >= 2 {
+			self.Position = st.Follow.Path[0]
+			self.Position.Z = 0
+			dir := st.Follow.Path[1].Sub(st.Follow.Path[0])
+			if dir.LenSq() > 1e-4 {
+				st.Heading = math.Atan2(dir.Y, dir.X)
+				self.Velocity = dir.Normalize().Scale(st.Follow.Speed * 0.65)
+			} else {
+				self.Velocity = ntactor.Vec3{}
+			}
+			st.LastProgressPos = self.Position
+			st.StuckTimer = 0
+			return
+		}
+	}
+}
+
 func (s *CitySim) tickVehicle(dt float64, self *ntactor.Actor, st *ActorBrainState, w *ntactor.World, maxSpeed, maxForce float64) {
 	g := s.Nav.RoadGraph
 	follow := st.Follow
+	arng := w.ActorRNG(self.ID)
 
 	if follow.Completed() || len(follow.Path) == 0 {
-		arng := w.ActorRNG(self.ID)
 		curNode := g.NearestNode(self.Position)
-		for tries := 0; tries < 10; tries++ {
-			candGoal := s.Nav.RoadNodes[arng.Intn(len(s.Nav.RoadNodes))]
-			if candGoal == curNode || g.Position(candGoal).Dist(g.Position(curNode)) < 25.0 {
-				continue
-			}
-			rawPath, ok := ntactor.FindPath(g, curNode, candGoal, 0)
-			if !ok || len(rawPath) < 2 {
-				continue
-			}
-			laneOffset := 1.45
-			if st.Role == RoleMotorcycle {
-				laneOffset = 0.95
-			}
-			follow.SetPath(s.offsetRightHandLane(rawPath, laneOffset))
-			st.RoadNode = curNode
-			st.GoalNode = candGoal
-			st.GoalPos = rawPath[len(rawPath)-1]
-			break
+		if !s.planVehicleRouteFrom(curNode, st, arng) {
+			// Vehicle reached the map boundary on a one-way exit street; circulate in via a perimeter entry!
+			s.reenterVehicleAtPerimeter(self, st, w, arng)
 		}
 	}
 
 	if len(follow.Path) == 0 || follow.CurrentIndex >= len(follow.Path) {
 		return
+	}
+
+	// Anti-stuck watchdog: if a vehicle makes no forward progress, advance waypoint or circulate.
+	if self.Position.Dist(st.LastProgressPos) >= 0.9 {
+		st.LastProgressPos = self.Position
+		st.StuckTimer = 0
+	} else {
+		st.StuckTimer += dt
+		if st.StuckTimer > 2.2 {
+			follow.CurrentIndex++
+			if st.StuckTimer > 4.0 || follow.CurrentIndex >= len(follow.Path) {
+				s.reenterVehicleAtPerimeter(self, st, w, arng)
+				return
+			}
+		}
 	}
 
 	// Forward corridor perception for pedestrians in the road/crosswalk and vehicles ahead.
@@ -571,20 +707,22 @@ func (s *CitySim) tickVehicle(dt float64, self *ntactor.Actor, st *ActorBrainSta
 
 		if nb.Tag == string(RolePedestrian) {
 			nbSurf := s.Nav.SurfaceAt(nb.Position)
-			if (nbSurf == SurfaceRoad || nbSurf == SurfaceCrosswalk) && ahead < 9.5 && lateral < 3.0 {
+			if (nbSurf == SurfaceRoad || nbSurf == SurfaceCrosswalk) && ahead < 9.0 && lateral < 2.8 {
 				yieldToPed = true
 				break
 			}
 		} else if nb.Tag == string(RoleCar) || nb.Tag == string(RoleMotorcycle) {
-			sameDir := nb.Velocity.Dot(fwd) > -0.2
-			if sameDir && ahead < 8.5 && lateral < 2.1 && ahead < carAheadDist {
+			cosDir := nb.Velocity.Dot(fwd)
+			// Only yield to vehicles moving roughly in our direction, or use deterministic ID tie-breaking
+			// at intersections so two stopped vehicles never wait for each other in a cycle.
+			if (cosDir > 0.1 || (cosDir > -0.25 && self.ID > nb.ID)) && ahead < 7.5 && lateral < 1.75 && ahead < carAheadDist {
 				carAheadDist = ahead
 				carAhead = nb
 			}
 		}
 	}
 
-	if yieldToPed {
+	if yieldToPed && st.StuckTimer < 2.0 {
 		// Brake smoothly for crossing pedestrians.
 		ntactor.ApplySteering(self, ntactor.Vec3{}, maxForce*1.8, maxSpeed, dt)
 		self.Position.Z = 0
@@ -598,13 +736,13 @@ func (s *CitySim) tickVehicle(dt float64, self *ntactor.Actor, st *ActorBrainSta
 	if carAhead != nil {
 		if st.Role == RoleCar {
 			// Cars queue behind the vehicle ahead in their lane.
-			if carAheadDist < 4.8 {
+			if carAheadDist < 4.5 && st.StuckTimer < 1.8 {
 				ntactor.ApplySteering(self, ntactor.Vec3{}, maxForce*1.6, maxSpeed, dt)
 				self.Position.Z = 0
 				st.Status = "QUEUED IN TRAFFIC"
 				return
 			}
-			targetSpeed = math.Min(maxSpeed, math.Max(1.5, carAhead.Velocity.Len()*0.85))
+			targetSpeed = math.Min(maxSpeed, math.Max(2.2, carAhead.Velocity.Len()*0.88))
 			st.Status = "FOLLOWING TRAFFIC"
 		} else {
 			// Motorcycles weave laterally around slower cars while staying on the road!
