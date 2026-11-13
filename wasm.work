@@ -4,4 +4,8 @@ use ./citysim
 
 // booba's WASM runtime relies on the js/wasm Program wiring and OSC 7501
 // action/status bridge provided by the neomantra Bubble Tea v2 fork.
-replace charm.land/bubbletea/v2 => github.com/neomantra/bubbletea/v2 v2.0.0-20261020122444-536722b0bdb6
+replace (
+	charm.land/bubbletea/v2 => github.com/neomantra/bubbletea/v2 v2.0.0-20261020122444-536722b0bdb6
+	nimbleterminal.dev/nt3d => ../nt3d
+	nimbleterminal.dev/ntmaps => ../ntmaps
+)

@@ -44,4 +44,7 @@ require (
 
 tool nimbleterminal.dev/booba/cmd/booba-assets
 
-replace nimbleterminal.dev/ntmaps => ../../ntmaps
+replace (
+	nimbleterminal.dev/nt3d => ../../nt3d
+	nimbleterminal.dev/ntmaps => ../../ntmaps
+)

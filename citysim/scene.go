@@ -7,6 +7,7 @@ import (
 	"hash/fnv"
 	"image/color"
 	"math"
+	"sync/atomic"
 
 	"nimbleterminal.dev/nt3d"
 	nt3dmath "nimbleterminal.dev/nt3d/math"
@@ -34,6 +35,31 @@ func (m CameraMode) String() string {
 	}
 }
 
+// LODMode controls how nt3d Scene.SetLOD tiers are applied to spatial city zones.
+type LODMode uint8
+
+const (
+	LODModeOn LODMode = iota
+	LODModeTint
+	LODModeOff
+)
+
+func (m LODMode) String() string {
+	switch m {
+	case LODModeTint:
+		return "LOD-TINT"
+	case LODModeOff:
+		return "LOD-OFF"
+	default:
+		return "LOD-ON"
+	}
+}
+
+const (
+	zoneNearDist = float32(460)
+	zoneMidDist  = float32(1050)
+)
+
 var (
 	buildingPalette = []color.RGBA{
 		{232, 198, 164, 255},
@@ -41,6 +67,11 @@ var (
 		{224, 174, 154, 255},
 		{188, 204, 176, 255},
 		{214, 206, 226, 255},
+	}
+	lodTintColors = [3]color.RGBA{
+		{46, 168, 76, 255},  // Near: Emerald
+		{230, 176, 48, 255}, // Mid: Amber
+		{214, 88, 72, 255},  // Far: Coral
 	}
 	carPalette = []color.RGBA{
 		{245, 196, 48, 255},  // NYC Taxi Yellow
@@ -84,27 +115,17 @@ var (
 	}
 )
 
-// ZoneLOD represents the active Level-Of-Detail tier for a spatial city zone.
-type ZoneLOD uint8
-
-const (
-	ZoneLOD0      ZoneLOD = iota // Near: full footprints + crease outlines + roads + sidewalks + crosswalks
-	ZoneLOD1                     // Mid: full footprints (no outlines) + roadbeds only
-	ZoneLOD2                     // Far: low-poly AABB massing boxes (no outlines, no street ribbons)
-	ZoneLODCulled                // Behind camera / outside view cone: 0 triangles
-)
-
 type zoneSceneChunk struct {
-	zone        CityZone
-	bldgNode    nt3d.NodeID
-	streetNode  nt3d.NodeID
-	bldgLOD0    nt3d.Geometry
-	bldgLOD2    nt3d.Geometry
-	streetLOD0  nt3d.Geometry
-	streetLOD1  nt3d.Geometry
-	currentLOD  ZoneLOD
-	currentOutl bool
-	initialized bool
+	zone       CityZone
+	bldgNode   nt3d.NodeID
+	streetNode nt3d.NodeID
+
+	bldgNearShared *nt3d.SharedGeometry
+	bldgFarShared  *nt3d.SharedGeometry
+	bldgTintShared [3]*nt3d.SharedGeometry
+
+	streetNearShared *nt3d.SharedGeometry
+	streetMidShared  *nt3d.SharedGeometry
 }
 
 // CitySceneAdapter synchronizes the abstract CitySim into an nt3d.Scene.
@@ -117,27 +138,28 @@ type CitySceneAdapter struct {
 	pathsNode     nt3d.NodeID
 	markerNode    nt3d.NodeID
 	zoneChunks    []zoneSceneChunk
-	LODCounts     [4]int
+	lastStats     atomic.Value // holds nt3d.FrameStats
 
 	actorNodes   map[ntactor.ActorID]nt3d.NodeID
 	nodeToActor  map[nt3d.NodeID]ntactor.ActorID
 	actorVariant map[ntactor.ActorID]string
 
-	vendorGeos [4]nt3d.Geometry
-	carGeos    [4]nt3d.Geometry
-	motoGeos   [3]nt3d.Geometry
-	pedStroll  nt3d.Geometry
-	pedVendor  nt3d.Geometry
-	pedUrgent  nt3d.Geometry
-	beaconGeo  nt3d.Geometry
-	markerGeo  nt3d.Geometry
+	vendorShared [4]*nt3d.SharedGeometry
+	carShared    [4]*nt3d.SharedGeometry
+	motoShared   [3]*nt3d.SharedGeometry
+	pedStroll    *nt3d.SharedGeometry
+	pedVendor    *nt3d.SharedGeometry
+	pedUrgent    *nt3d.SharedGeometry
+	beaconShared *nt3d.SharedGeometry
+	markerShared *nt3d.SharedGeometry
 
+	LODMode    LODMode
 	ToonOn     bool
 	OutlinesOn bool
 	ShowPaths  bool
 }
 
-// NewCitySceneAdapter builds the static city geometry and pre-compiles actor meshes.
+// NewCitySceneAdapter builds the static city geometry and pre-compiles shared actor meshes.
 func NewCitySceneAdapter(cm *CityMap) (*CitySceneAdapter, error) {
 	scene := nt3d.NewScene()
 	scene.SetPickIndexing(true)
@@ -148,6 +170,7 @@ func NewCitySceneAdapter(cm *CityMap) (*CitySceneAdapter, error) {
 		actorNodes:   make(map[ntactor.ActorID]nt3d.NodeID),
 		nodeToActor:  make(map[nt3d.NodeID]ntactor.ActorID),
 		actorVariant: make(map[ntactor.ActorID]string),
+		LODMode:      LODModeOn,
 		ToonOn:       true,
 		OutlinesOn:   true,
 		ShowPaths:    true,
@@ -163,6 +186,20 @@ func NewCitySceneAdapter(cm *CityMap) (*CitySceneAdapter, error) {
 		return nil, err
 	}
 	return a, nil
+}
+
+// RecordFrameStats stores the latest frustum-culled and LOD-selected FrameStats from nt3d.
+func (a *CitySceneAdapter) RecordFrameStats(st nt3d.FrameStats) {
+	a.lastStats.Store(st)
+}
+
+// LastFrameStats returns the latest recorded FrameStats (and whether one has been recorded yet).
+func (a *CitySceneAdapter) LastFrameStats() (nt3d.FrameStats, bool) {
+	v := a.lastStats.Load()
+	if v == nil {
+		return nt3d.FrameStats{}, false
+	}
+	return v.(nt3d.FrameStats), true
 }
 
 func (a *CitySceneAdapter) buildStaticCity(cm *CityMap) error {
@@ -185,6 +222,10 @@ func (a *CitySceneAdapter) buildStaticCity(cm *CityMap) error {
 	if a.markerNode, err = a.scene.Add(nt3d.Root, "selected-marker"); err != nil {
 		return err
 	}
+	if err := a.scene.SetNodeShared(a.markerNode, a.markerShared); err != nil {
+		return err
+	}
+	_ = a.scene.SetVisible(a.markerNode, false)
 
 	// Ground quad covering the city block.
 	groundGeo := buildQuadGeometry(
@@ -200,7 +241,7 @@ func (a *CitySceneAdapter) buildStaticCity(cm *CityMap) error {
 		return err
 	}
 
-	// Build per-zone multi-tier LOD meshes for buildings and streets.
+	// Build per-zone shared meshes for nt3d Scene.SetLOD and frustum culling.
 	a.zoneChunks = make([]zoneSceneChunk, len(cm.Zones))
 	for i, z := range cm.Zones {
 		bNode, err := a.scene.Add(a.buildingsNode, fmt.Sprintf("zone-bldgs-%d-%d", z.Col, z.Row))
@@ -212,27 +253,133 @@ func (a *CitySceneAdapter) buildStaticCity(cm *CityMap) error {
 			return err
 		}
 
-		bLOD0, bLOD2 := buildZoneBuildingLODs(z.RenderBuildings)
-		sLOD1 := buildSegmentRibbons(z.RoadSegs, 0.05, cityRoadColor)
-		sLOD0 := mergeGeometries(
-			buildSegmentRibbons(z.Sidewalks, 0.02, citySidewalkColor),
-			sLOD1,
-			buildCrosswalkZebras(z.Crosswalks, 0.08, cityCrosswalkCol),
-		)
-
-		a.zoneChunks[i] = zoneSceneChunk{
+		ch := zoneSceneChunk{
 			zone:       z,
 			bldgNode:   bNode,
 			streetNode: sNode,
-			bldgLOD0:   bLOD0,
-			bldgLOD2:   bLOD2,
-			streetLOD0: sLOD0,
-			streetLOD1: sLOD1,
 		}
+
+		bNear, bFar := buildZoneBuildingLODs(z.RenderBuildings)
+		if len(bNear.Vertices) > 0 {
+			if ch.bldgNearShared, err = nt3d.NewSharedGeometry(bNear); err != nil {
+				return err
+			}
+			farGeo := bFar
+			if len(farGeo.Vertices) == 0 {
+				farGeo = bNear
+			}
+			if ch.bldgFarShared, err = nt3d.NewSharedGeometry(farGeo); err != nil {
+				return err
+			}
+			for t, col := range lodTintColors {
+				src := bNear
+				if t == 2 {
+					src = farGeo
+				}
+				if ch.bldgTintShared[t], err = nt3d.NewSharedGeometry(tintGeometry(src, col)); err != nil {
+					return err
+				}
+			}
+		} else {
+			_ = a.scene.SetVisible(bNode, false)
+		}
+
+		sMid := buildSegmentRibbons(z.RoadSegs, 0.05, cityRoadColor)
+		sNear, err := nt3d.MergeGeometry(
+			buildSegmentRibbons(z.Sidewalks, 0.02, citySidewalkColor),
+			sMid,
+			buildCrosswalkZebras(z.Crosswalks, 0.08, cityCrosswalkCol),
+		)
+		if err != nil {
+			return err
+		}
+		if len(sNear.Vertices) > 0 {
+			if ch.streetNearShared, err = nt3d.NewSharedGeometry(sNear); err != nil {
+				return err
+			}
+			if len(sMid.Vertices) > 0 {
+				if ch.streetMidShared, err = nt3d.NewSharedGeometry(sMid); err != nil {
+					return err
+				}
+			} else {
+				ch.streetMidShared = ch.streetNearShared
+			}
+		} else {
+			_ = a.scene.SetVisible(sNode, false)
+		}
+
+		a.zoneChunks[i] = ch
 	}
 
-	a.UpdateZoneLODs(defaultOrbitCamera(cm.HalfExtent), CamModeOrbit)
+	return a.applyZoneLODs()
+}
+
+func (a *CitySceneAdapter) applyZoneLODs() error {
+	var ink nt3d.OutlineStyle
+	if a.OutlinesOn {
+		ink = nt3d.OutlineStyle{Width: 2, Color: cityInkColor, Crease: 30}
+	}
+
+	for i := range a.zoneChunks {
+		ch := &a.zoneChunks[i]
+		if ch.bldgNearShared != nil {
+			switch a.LODMode {
+			case LODModeOn:
+				// Near and Mid share the exact same SharedGeometry buffer on the GPU;
+				// Near enables crease outlines while Mid omits outlines and Far swaps to AABB massing.
+				if err := a.scene.SetLOD(ch.bldgNode, []nt3d.LODLevel{
+					{MaxDistance: zoneNearDist, Shared: ch.bldgNearShared, Outline: ink},
+					{MaxDistance: zoneMidDist, Shared: ch.bldgNearShared},
+					{MaxDistance: 0, Shared: ch.bldgFarShared},
+				}); err != nil {
+					return err
+				}
+			case LODModeTint:
+				if err := a.scene.SetLOD(ch.bldgNode, []nt3d.LODLevel{
+					{MaxDistance: zoneNearDist, Shared: ch.bldgTintShared[0], Outline: ink},
+					{MaxDistance: zoneMidDist, Shared: ch.bldgTintShared[1]},
+					{MaxDistance: 0, Shared: ch.bldgTintShared[2]},
+				}); err != nil {
+					return err
+				}
+			case LODModeOff:
+				if err := a.scene.SetNodeShared(ch.bldgNode, ch.bldgNearShared); err != nil {
+					return err
+				}
+				if err := a.scene.SetOutline(ch.bldgNode, ink); err != nil {
+					return err
+				}
+			}
+		}
+
+		if ch.streetNearShared != nil {
+			if a.LODMode == LODModeOff {
+				if err := a.scene.SetNodeShared(ch.streetNode, ch.streetNearShared); err != nil {
+					return err
+				}
+			} else {
+				// Final MaxDistance is finite (zoneMidDist), so nt3d automatically hides
+				// distant street ribbons beyond 1050m!
+				if err := a.scene.SetLOD(ch.streetNode, []nt3d.LODLevel{
+					{MaxDistance: zoneNearDist, Shared: ch.streetNearShared},
+					{MaxDistance: zoneMidDist, Shared: ch.streetMidShared},
+				}); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	return nil
+}
+
+func tintGeometry(g nt3d.Geometry, c color.RGBA) nt3d.Geometry {
+	out := g
+	out.Vertices = make([]nt3d.Vertex, len(g.Vertices))
+	copy(out.Vertices, g.Vertices)
+	for i := range out.Vertices {
+		out.Vertices[i].Color = c
+	}
+	return out
 }
 
 func buildZoneBuildingLODs(buildings []BuildingVolume) (lod0, lod2 nt3d.Geometry) {
@@ -296,117 +443,6 @@ func appendMassingBox(dst *nt3d.Geometry, minX, minY, maxX, maxY, baseZ, topZ fl
 	}
 }
 
-func mergeGeometries(geos ...nt3d.Geometry) nt3d.Geometry {
-	var out nt3d.Geometry
-	for _, g := range geos {
-		if len(g.Vertices) == 0 {
-			continue
-		}
-		base := uint32(len(out.Vertices))
-		out.Vertices = append(out.Vertices, g.Vertices...)
-		for _, idx := range g.Indices {
-			out.Indices = append(out.Indices, base+idx)
-		}
-	}
-	if len(out.Vertices) > 0 {
-		out.Bounds = nt3d.GeometryBounds(out)
-	}
-	return out
-}
-
-// UpdateZoneLODs dynamically assigns each spatial zone to LOD0 (near), LOD1 (mid),
-// LOD2 (far massing), or Culled (behind camera / out of cone) and updates only
-// changed scene nodes.
-func (a *CitySceneAdapter) UpdateZoneLODs(cam nt3d.Camera, mode CameraMode) {
-	a.LODCounts = [4]int{}
-	var ink nt3d.OutlineStyle
-	if a.OutlinesOn {
-		ink = nt3d.OutlineStyle{Width: 2, Color: cityInkColor, Crease: 30}
-	}
-
-	refX := float64(cam.Target.X)
-	refY := float64(cam.Target.Y)
-	eyeX, eyeY := refX, refY
-	fwdX, fwdY := 0.0, 1.0
-	if mode != CamModeOrbit {
-		eye := cam.Eye()
-		eyeX = float64(eye.X)
-		eyeY = float64(eye.Y)
-		refX, refY = eyeX, eyeY
-		dx := float64(cam.Target.X - eye.X)
-		dy := float64(cam.Target.Y - eye.Y)
-		if l := math.Hypot(dx, dy); l > 1e-5 {
-			fwdX, fwdY = dx/l, dy/l
-		}
-	}
-
-	for i := range a.zoneChunks {
-		ch := &a.zoneChunks[i]
-		dx := ch.zone.Center.X - refX
-		dy := ch.zone.Center.Y - refY
-		dist := math.Max(0, math.Hypot(dx, dy)-ch.zone.Radius)
-
-		var lod ZoneLOD
-		if mode != CamModeOrbit {
-			toX := ch.zone.Center.X - eyeX
-			toY := ch.zone.Center.Y - eyeY
-			along := toX*fwdX + toY*fwdY
-			perp := math.Abs(-toX*fwdY + toY*fwdX)
-			switch {
-			case along < -(ch.zone.Radius + 24.0):
-				lod = ZoneLODCulled
-			case along > 0 && perp > along*1.45+ch.zone.Radius+32.0:
-				lod = ZoneLODCulled
-			case dist <= 440.0:
-				lod = ZoneLOD0
-			case dist <= 950.0:
-				lod = ZoneLOD1
-			default:
-				lod = ZoneLOD2
-			}
-		} else {
-			switch {
-			case dist <= 520.0:
-				lod = ZoneLOD0
-			case dist <= 1150.0:
-				lod = ZoneLOD1
-			default:
-				lod = ZoneLOD2
-			}
-		}
-
-		a.LODCounts[lod]++
-		wantOutl := a.OutlinesOn && lod == ZoneLOD0
-		if ch.initialized && ch.currentLOD == lod && ch.currentOutl == wantOutl {
-			continue
-		}
-
-		switch lod {
-		case ZoneLOD0:
-			_ = a.scene.SetNodeGeometry(ch.bldgNode, ch.bldgLOD0)
-			_ = a.scene.SetNodeGeometry(ch.streetNode, ch.streetLOD0)
-		case ZoneLOD1:
-			_ = a.scene.SetNodeGeometry(ch.bldgNode, ch.bldgLOD0)
-			_ = a.scene.SetNodeGeometry(ch.streetNode, ch.streetLOD1)
-		case ZoneLOD2:
-			_ = a.scene.SetNodeGeometry(ch.bldgNode, ch.bldgLOD2)
-			_ = a.scene.SetNodeGeometry(ch.streetNode, nt3d.Geometry{})
-		case ZoneLODCulled:
-			_ = a.scene.SetNodeGeometry(ch.bldgNode, nt3d.Geometry{})
-			_ = a.scene.SetNodeGeometry(ch.streetNode, nt3d.Geometry{})
-		}
-
-		if wantOutl {
-			_ = a.scene.SetOutline(ch.bldgNode, ink)
-		} else {
-			_ = a.scene.SetOutline(ch.bldgNode, nt3d.OutlineStyle{})
-		}
-		ch.currentLOD = lod
-		ch.currentOutl = wantOutl
-		ch.initialized = true
-	}
-}
-
 func (a *CitySceneAdapter) toonStyle(rim float32) nt3d.ToonStyle {
 	if !a.ToonOn {
 		return nt3d.ToonStyle{}
@@ -419,7 +455,7 @@ func (a *CitySceneAdapter) toonStyle(rim float32) nt3d.ToonStyle {
 	}
 }
 
-// ApplyStyle updates the cel-shading (toon) and outline/crease styles on the scene.
+// ApplyStyle updates the cel-shading (toon), outline/crease styles, and zone LODs on the scene.
 func (a *CitySceneAdapter) ApplyStyle() error {
 	if err := a.scene.SetToon(nt3d.Root, a.toonStyle(0)); err != nil {
 		return err
@@ -434,17 +470,7 @@ func (a *CitySceneAdapter) ApplyStyle() error {
 	if err := a.scene.SetOutline(a.actorsGroup, ink); err != nil {
 		return err
 	}
-	for i := range a.zoneChunks {
-		ch := &a.zoneChunks[i]
-		wantOutl := a.OutlinesOn && ch.currentLOD == ZoneLOD0
-		if wantOutl {
-			_ = a.scene.SetOutline(ch.bldgNode, ink)
-		} else {
-			_ = a.scene.SetOutline(ch.bldgNode, nt3d.OutlineStyle{})
-		}
-		ch.currentOutl = wantOutl
-	}
-	return nil
+	return a.applyZoneLODs()
 }
 
 // Sync updates all actor nodes, A* path lines, and selection markers from the simulation world.
@@ -460,20 +486,20 @@ func (a *CitySceneAdapter) Sync(sim *CitySim, selectedID ntactor.ActorID, hideMa
 
 		node, exists := a.actorNodes[act.ID]
 		if !exists {
-			geo := a.geometryForVariant(variant, st)
+			sg := a.sharedForVariant(variant, st)
 			var err error
 			node, err = a.scene.Add(a.actorsGroup, fmt.Sprintf("actor-%d", act.ID))
 			if err != nil {
 				continue
 			}
-			_ = a.scene.SetNodeGeometry(node, geo)
+			_ = a.scene.SetNodeShared(node, sg)
 			_ = a.scene.SetToon(node, a.toonStyle(0.28))
 			a.actorNodes[act.ID] = node
 			a.nodeToActor[node] = act.ID
 			a.actorVariant[act.ID] = variant
 		} else if a.actorVariant[act.ID] != variant {
-			geo := a.geometryForVariant(variant, st)
-			_ = a.scene.SetNodeGeometry(node, geo)
+			sg := a.sharedForVariant(variant, st)
+			_ = a.scene.SetNodeShared(node, sg)
 			_ = a.scene.SetToon(node, a.toonStyle(0.28))
 			a.actorVariant[act.ID] = variant
 		}
@@ -522,22 +548,27 @@ func (a *CitySceneAdapter) Sync(sim *CitySim, selectedID ntactor.ActorID, hideMa
 		}
 	}
 
-	_ = a.scene.SetNodeGeometry(a.pathsNode, nt3d.Geometry{
-		Lines:     pathLines,
-		LineWidth: 2,
-	})
+	if len(pathLines) > 0 {
+		_ = a.scene.SetNodeGeometry(a.pathsNode, nt3d.Geometry{
+			Lines:     pathLines,
+			LineWidth: 2,
+		})
+		_ = a.scene.SetVisible(a.pathsNode, true)
+	} else {
+		_ = a.scene.SetVisible(a.pathsNode, false)
+	}
 
-	// Update overhead selection ring around the currently tracked actor.
+	// Update overhead selection ring around the currently tracked actor using SetVisible.
 	if sel := w.ActorByID(selectedID); sel != nil && !hideMarker {
-		_ = a.scene.SetNodeGeometry(a.markerNode, a.markerGeo)
 		ringPos := nt3dmath.Vec3{
 			X: float32(sel.Position.X),
 			Y: float32(sel.Position.Y),
 			Z: 0.22,
 		}
 		_ = a.scene.SetTransform(a.markerNode, nt3dmath.Translation(ringPos))
+		_ = a.scene.SetVisible(a.markerNode, true)
 	} else {
-		_ = a.scene.SetNodeGeometry(a.markerNode, nt3d.Geometry{})
+		_ = a.scene.SetVisible(a.markerNode, false)
 	}
 }
 
@@ -553,11 +584,11 @@ func (a *CitySceneAdapter) variantForActor(act *ntactor.Actor, st *ActorBrainSta
 	}
 	switch st.Role {
 	case RoleVendor:
-		return fmt.Sprintf("vendor:%d", st.ColorIdx%len(a.vendorGeos))
+		return fmt.Sprintf("vendor:%d", st.ColorIdx%len(a.vendorShared))
 	case RoleCar:
-		return fmt.Sprintf("car:%d", st.ColorIdx%len(a.carGeos))
+		return fmt.Sprintf("car:%d", st.ColorIdx%len(a.carShared))
 	case RoleMotorcycle:
-		return fmt.Sprintf("moto:%d", st.ColorIdx%len(a.motoGeos))
+		return fmt.Sprintf("moto:%d", st.ColorIdx%len(a.motoShared))
 	case RolePedestrian:
 		if st.Urgent {
 			return "ped:urgent"
@@ -571,7 +602,7 @@ func (a *CitySceneAdapter) variantForActor(act *ntactor.Actor, st *ActorBrainSta
 	}
 }
 
-func (a *CitySceneAdapter) geometryForVariant(variant string, st *ActorBrainState) nt3d.Geometry {
+func (a *CitySceneAdapter) sharedForVariant(variant string, st *ActorBrainState) *nt3d.SharedGeometry {
 	idx := 0
 	if st != nil {
 		idx = st.ColorIdx
@@ -584,13 +615,13 @@ func (a *CitySceneAdapter) geometryForVariant(variant string, st *ActorBrainStat
 	case variant == "ped:stroll":
 		return a.pedStroll
 	case variant == "beacon":
-		return a.beaconGeo
+		return a.beaconShared
 	case len(variant) >= 7 && variant[:7] == "vendor:":
-		return a.vendorGeos[idx%len(a.vendorGeos)]
+		return a.vendorShared[idx%len(a.vendorShared)]
 	case len(variant) >= 4 && variant[:4] == "car:":
-		return a.carGeos[idx%len(a.carGeos)]
+		return a.carShared[idx%len(a.carShared)]
 	case len(variant) >= 5 && variant[:5] == "moto:":
-		return a.motoGeos[idx%len(a.motoGeos)]
+		return a.motoShared[idx%len(a.motoShared)]
 	default:
 		return a.pedStroll
 	}
@@ -700,75 +731,82 @@ type meshPart struct {
 	transform nt3dmath.Mat4
 }
 
-func mergeParts(parts ...meshPart) nt3d.Geometry {
-	var out nt3d.Geometry
+func mergeParts(drop nt3d.DropShadow, parts ...meshPart) (*nt3d.SharedGeometry, error) {
+	transformed := make([]nt3d.Geometry, 0, len(parts))
 	for _, p := range parts {
-		base := uint32(len(out.Vertices))
-		for _, v := range p.geo.Vertices {
-			pos := p.transform.Point(v.Position)
-			norm := p.transform.Direction(v.Normal).Normalize()
-			out.Vertices = append(out.Vertices, nt3d.Vertex{
-				Position: pos,
-				Normal:   norm,
-				Color:    v.Color,
-			})
+		tg, err := nt3d.TransformGeometry(p.geo, p.transform)
+		if err != nil {
+			return nil, err
 		}
-		for _, idx := range p.geo.Indices {
-			out.Indices = append(out.Indices, base+idx)
-		}
+		transformed = append(transformed, tg)
 	}
-	out.Bounds = nt3d.GeometryBounds(out)
-	return out
+	merged, err := nt3d.MergeGeometry(transformed...)
+	if err != nil {
+		return nil, err
+	}
+	merged.DropShadow = drop
+	return nt3d.NewSharedGeometry(merged)
 }
 
 func (a *CitySceneAdapter) buildActorArchetypes() error {
+	actorShadow := nt3d.DropShadow{Strength: 0.35, FixedFloor: true, FloorZ: 0.08}
 	var err error
-	if a.pedStroll, err = buildPedestrianMesh(color.RGBA{82, 194, 242, 255}); err != nil {
+	if a.pedStroll, err = buildPedestrianShared(color.RGBA{82, 194, 242, 255}, actorShadow); err != nil {
 		return err
 	}
-	if a.pedVendor, err = buildPedestrianMesh(color.RGBA{250, 198, 68, 255}); err != nil {
+	if a.pedVendor, err = buildPedestrianShared(color.RGBA{250, 198, 68, 255}, actorShadow); err != nil {
 		return err
 	}
-	if a.pedUrgent, err = buildPedestrianMesh(color.RGBA{255, 98, 72, 255}); err != nil {
+	if a.pedUrgent, err = buildPedestrianShared(color.RGBA{255, 98, 72, 255}, actorShadow); err != nil {
 		return err
 	}
-	for i := range a.vendorGeos {
-		if a.vendorGeos[i], err = buildVendorStallMesh(vendorCanopyPalette[i%len(vendorCanopyPalette)]); err != nil {
+	for i := range a.vendorShared {
+		if a.vendorShared[i], err = buildVendorStallShared(vendorCanopyPalette[i%len(vendorCanopyPalette)], actorShadow); err != nil {
 			return err
 		}
 	}
-	for i := range a.carGeos {
-		if a.carGeos[i], err = buildCarMesh(carPalette[i%len(carPalette)]); err != nil {
+	for i := range a.carShared {
+		if a.carShared[i], err = buildCarShared(carPalette[i%len(carPalette)], actorShadow); err != nil {
 			return err
 		}
 	}
-	for i := range a.motoGeos {
-		if a.motoGeos[i], err = buildMotorcycleMesh(motoPalette[i%len(motoPalette)]); err != nil {
+	for i := range a.motoShared {
+		if a.motoShared[i], err = buildMotorcycleShared(motoPalette[i%len(motoPalette)], actorShadow); err != nil {
 			return err
 		}
 	}
-	if a.beaconGeo, err = nt3d.BuildTorus(nt3d.Torus{
+	beaconGeo, err := nt3d.BuildTorus(nt3d.Torus{
 		MajorRadius: 1.2,
 		MinorRadius: 0.35,
 		Segments:    24,
 		Sides:       12,
 		Color:       color.RGBA{255, 218, 68, 255},
-	}); err != nil {
+	})
+	if err != nil {
 		return err
 	}
-	if a.markerGeo, err = nt3d.BuildTorus(nt3d.Torus{
+	beaconGeo.DropShadow = actorShadow
+	if a.beaconShared, err = nt3d.NewSharedGeometry(beaconGeo); err != nil {
+		return err
+	}
+
+	markerGeo, err := nt3d.BuildTorus(nt3d.Torus{
 		MajorRadius: 2.2,
 		MinorRadius: 0.18,
 		Segments:    28,
 		Sides:       10,
 		Color:       color.RGBA{255, 242, 82, 255},
-	}); err != nil {
+	})
+	if err != nil {
+		return err
+	}
+	if a.markerShared, err = nt3d.NewSharedGeometry(markerGeo); err != nil {
 		return err
 	}
 	return nil
 }
 
-func buildPedestrianMesh(coatColor color.RGBA) (nt3d.Geometry, error) {
+func buildPedestrianParts(coatColor color.RGBA) ([]meshPart, error) {
 	torso, err := nt3d.BuildCylinder(nt3d.Cylinder{
 		BottomRadius: 0.48,
 		TopRadius:    0.34,
@@ -777,7 +815,7 @@ func buildPedestrianMesh(coatColor color.RGBA) (nt3d.Geometry, error) {
 		Color:        coatColor,
 	})
 	if err != nil {
-		return nt3d.Geometry{}, err
+		return nil, err
 	}
 	head, err := nt3d.BuildSphere(nt3d.Sphere{
 		Radius:   0.36,
@@ -786,28 +824,36 @@ func buildPedestrianMesh(coatColor color.RGBA) (nt3d.Geometry, error) {
 		Color:    color.RGBA{244, 214, 188, 255},
 	})
 	if err != nil {
-		return nt3d.Geometry{}, err
+		return nil, err
 	}
-	return mergeParts(
-		meshPart{geo: torso, transform: nt3dmath.Translation(nt3dmath.Vec3{Z: 0.80})},
-		meshPart{geo: head, transform: nt3dmath.Translation(nt3dmath.Vec3{Z: 1.92})},
-	), nil
+	return []meshPart{
+		{geo: torso, transform: nt3dmath.Translation(nt3dmath.Vec3{Z: 0.80})},
+		{geo: head, transform: nt3dmath.Translation(nt3dmath.Vec3{Z: 1.92})},
+	}, nil
 }
 
-func buildVendorStallMesh(canopyColor color.RGBA) (nt3d.Geometry, error) {
+func buildPedestrianShared(coatColor color.RGBA, drop nt3d.DropShadow) (*nt3d.SharedGeometry, error) {
+	parts, err := buildPedestrianParts(coatColor)
+	if err != nil {
+		return nil, err
+	}
+	return mergeParts(drop, parts...)
+}
+
+func buildVendorStallShared(canopyColor color.RGBA, drop nt3d.DropShadow) (*nt3d.SharedGeometry, error) {
 	cart, err := nt3d.BuildCuboid(nt3d.Cuboid{
 		Size:  nt3dmath.Vec3{X: 2.2, Y: 1.4, Z: 1.15},
 		Color: color.RGBA{218, 142, 78, 255},
 	})
 	if err != nil {
-		return nt3d.Geometry{}, err
+		return nil, err
 	}
 	counter, err := nt3d.BuildCuboid(nt3d.Cuboid{
 		Size:  nt3dmath.Vec3{X: 2.4, Y: 1.6, Z: 0.16},
 		Color: color.RGBA{242, 238, 228, 255},
 	})
 	if err != nil {
-		return nt3d.Geometry{}, err
+		return nil, err
 	}
 	pole, err := nt3d.BuildCylinder(nt3d.Cylinder{
 		BottomRadius: 0.09,
@@ -817,7 +863,7 @@ func buildVendorStallMesh(canopyColor color.RGBA) (nt3d.Geometry, error) {
 		Color:        color.RGBA{180, 186, 196, 255},
 	})
 	if err != nil {
-		return nt3d.Geometry{}, err
+		return nil, err
 	}
 	canopy, err := nt3d.BuildCylinder(nt3d.Cylinder{
 		BottomRadius: 2.05,
@@ -827,51 +873,57 @@ func buildVendorStallMesh(canopyColor color.RGBA) (nt3d.Geometry, error) {
 		Color:        canopyColor,
 	})
 	if err != nil {
-		return nt3d.Geometry{}, err
+		return nil, err
 	}
-	vendorPerson, err := buildPedestrianMesh(canopyColor)
+	personParts, err := buildPedestrianParts(canopyColor)
 	if err != nil {
-		return nt3d.Geometry{}, err
+		return nil, err
 	}
-	return mergeParts(
-		meshPart{geo: cart, transform: nt3dmath.Translation(nt3dmath.Vec3{Z: 0.58})},
-		meshPart{geo: counter, transform: nt3dmath.Translation(nt3dmath.Vec3{Z: 1.22})},
-		meshPart{geo: pole, transform: nt3dmath.Translation(nt3dmath.Vec3{Z: 1.85})},
-		meshPart{geo: canopy, transform: nt3dmath.Translation(nt3dmath.Vec3{Z: 3.25})},
-		meshPart{geo: vendorPerson, transform: nt3dmath.Translation(nt3dmath.Vec3{X: -1.15, Y: 0, Z: 0})},
-	), nil
+	parts := []meshPart{
+		{geo: cart, transform: nt3dmath.Translation(nt3dmath.Vec3{Z: 0.58})},
+		{geo: counter, transform: nt3dmath.Translation(nt3dmath.Vec3{Z: 1.22})},
+		{geo: pole, transform: nt3dmath.Translation(nt3dmath.Vec3{Z: 1.85})},
+		{geo: canopy, transform: nt3dmath.Translation(nt3dmath.Vec3{Z: 3.25})},
+	}
+	for _, pp := range personParts {
+		parts = append(parts, meshPart{
+			geo:       pp.geo,
+			transform: nt3dmath.Translation(nt3dmath.Vec3{X: -1.15, Y: 0, Z: 0}).Mul(pp.transform),
+		})
+	}
+	return mergeParts(drop, parts...)
 }
 
-func buildCarMesh(bodyColor color.RGBA) (nt3d.Geometry, error) {
+func buildCarShared(bodyColor color.RGBA, drop nt3d.DropShadow) (*nt3d.SharedGeometry, error) {
 	chassis, err := nt3d.BuildCuboid(nt3d.Cuboid{
 		Size:  nt3dmath.Vec3{X: 4.6, Y: 2.1, Z: 0.92},
 		Color: bodyColor,
 	})
 	if err != nil {
-		return nt3d.Geometry{}, err
+		return nil, err
 	}
 	cabin, err := nt3d.BuildCuboid(nt3d.Cuboid{
 		Size:  nt3dmath.Vec3{X: 2.3, Y: 1.78, Z: 0.78},
 		Color: color.RGBA{58, 72, 92, 255},
 	})
 	if err != nil {
-		return nt3d.Geometry{}, err
+		return nil, err
 	}
 	bumper, err := nt3d.BuildCuboid(nt3d.Cuboid{
 		Size:  nt3dmath.Vec3{X: 0.22, Y: 1.7, Z: 0.34},
 		Color: color.RGBA{255, 248, 210, 255},
 	})
 	if err != nil {
-		return nt3d.Geometry{}, err
+		return nil, err
 	}
 	wheel, err := nt3d.BuildCuboid(nt3d.Cuboid{
 		Size:  nt3dmath.Vec3{X: 0.85, Y: 0.32, Z: 0.72},
 		Color: color.RGBA{34, 38, 44, 255},
 	})
 	if err != nil {
-		return nt3d.Geometry{}, err
+		return nil, err
 	}
-	return mergeParts(
+	return mergeParts(drop,
 		meshPart{geo: chassis, transform: nt3dmath.Translation(nt3dmath.Vec3{Z: 0.68})},
 		meshPart{geo: cabin, transform: nt3dmath.Translation(nt3dmath.Vec3{X: -0.25, Z: 1.48})},
 		meshPart{geo: bumper, transform: nt3dmath.Translation(nt3dmath.Vec3{X: 2.28, Z: 0.68})},
@@ -879,23 +931,23 @@ func buildCarMesh(bodyColor color.RGBA) (nt3d.Geometry, error) {
 		meshPart{geo: wheel, transform: nt3dmath.Translation(nt3dmath.Vec3{X: 1.35, Y: -1.05, Z: 0.38})},
 		meshPart{geo: wheel, transform: nt3dmath.Translation(nt3dmath.Vec3{X: -1.35, Y: 1.05, Z: 0.38})},
 		meshPart{geo: wheel, transform: nt3dmath.Translation(nt3dmath.Vec3{X: -1.35, Y: -1.05, Z: 0.38})},
-	), nil
+	)
 }
 
-func buildMotorcycleMesh(bikeColor color.RGBA) (nt3d.Geometry, error) {
+func buildMotorcycleShared(bikeColor color.RGBA, drop nt3d.DropShadow) (*nt3d.SharedGeometry, error) {
 	frameGeo, err := nt3d.BuildCuboid(nt3d.Cuboid{
 		Size:  nt3dmath.Vec3{X: 2.35, Y: 0.58, Z: 0.72},
 		Color: bikeColor,
 	})
 	if err != nil {
-		return nt3d.Geometry{}, err
+		return nil, err
 	}
 	wheelGeo, err := nt3d.BuildCuboid(nt3d.Cuboid{
 		Size:  nt3dmath.Vec3{X: 0.72, Y: 0.28, Z: 0.72},
 		Color: color.RGBA{32, 36, 42, 255},
 	})
 	if err != nil {
-		return nt3d.Geometry{}, err
+		return nil, err
 	}
 	riderTorso, err := nt3d.BuildCylinder(nt3d.Cylinder{
 		BottomRadius: 0.30,
@@ -905,7 +957,7 @@ func buildMotorcycleMesh(bikeColor color.RGBA) (nt3d.Geometry, error) {
 		Color:        color.RGBA{48, 56, 72, 255},
 	})
 	if err != nil {
-		return nt3d.Geometry{}, err
+		return nil, err
 	}
 	helmet, err := nt3d.BuildSphere(nt3d.Sphere{
 		Radius:   0.30,
@@ -914,15 +966,15 @@ func buildMotorcycleMesh(bikeColor color.RGBA) (nt3d.Geometry, error) {
 		Color:    bikeColor,
 	})
 	if err != nil {
-		return nt3d.Geometry{}, err
+		return nil, err
 	}
-	return mergeParts(
+	return mergeParts(drop,
 		meshPart{geo: frameGeo, transform: nt3dmath.Translation(nt3dmath.Vec3{Z: 0.58})},
 		meshPart{geo: wheelGeo, transform: nt3dmath.Translation(nt3dmath.Vec3{X: 0.88, Z: 0.38})},
 		meshPart{geo: wheelGeo, transform: nt3dmath.Translation(nt3dmath.Vec3{X: -0.88, Z: 0.38})},
 		meshPart{geo: riderTorso, transform: nt3dmath.Translation(nt3dmath.Vec3{X: -0.1, Z: 1.28})},
 		meshPart{geo: helmet, transform: nt3dmath.Translation(nt3dmath.Vec3{X: 0.05, Z: 1.90})},
-	), nil
+	)
 }
 
 func buildQuadGeometry(minX, minY, maxX, maxY, z float32, c color.RGBA) nt3d.Geometry {
@@ -978,6 +1030,5 @@ func buildSegmentRibbons(segs []PathSegment, z float32, c color.RGBA) nt3d.Geome
 }
 
 func buildCrosswalkZebras(segs []PathSegment, z float32, c color.RGBA) nt3d.Geometry {
-	// Render crosswalks as crisp bright ribbons slightly above the road surface.
 	return buildSegmentRibbons(segs, z, c)
 }

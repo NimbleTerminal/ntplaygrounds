@@ -16,31 +16,37 @@ go run .
 ### Flags
 
 - `-seed <uint>`: Deterministic simulation seed (default `42`)
-- `-map <file.json>`: Optional path to an OpenStreetMap JSON file (defaults to embedded `neighborhood.json`)
-- `-radius <meters>`: Optional city crop half-extent in meters (`0` uses the full map bounds)
-- `-fetch-osm <file.json>`: Fetch & compact OpenStreetMap JSON via `ntmaps/city` and exit
-- `-overpass`: Use Overpass QL for `-fetch-osm` (auto-enabled when bounds exceed 1.5 km)
-- `-lat <deg>` / `-lon <deg>`: Center coordinates for `-fetch-osm` when using `-radius`
-- `-south <deg>` / `-west <deg>` / `-north <deg>` / `-east <deg>`: Explicit WGS84 bounding box for `-fetch-osm`
+- `-map <file.json[.gz]>`: Optional path to an OpenStreetMap JSON / `.json.gz` file (defaults to embedded `neighborhood.json`)
+- `-osm`: Load a live neighborhood from NTCloud (`/v1/geo/neighborhood`) or Overpass instead of the embedded map
+- `-place "<query>"`: Forward-geocode a place name via NTCloud (`geocode.NTCloud`) and load its live neighborhood (or center `-fetch-osm`)
+- `-geo-url <url>`: NTCloud geo service root ending in `/v1/geo` (defaults to `$NTMAPS_GEO_URL` or `https://geo.nimbleterminal.com/v1/geo`; honors optional `$NTCLOUD_TOKEN`)
+- `-radius <meters>`: Optional city crop or live sample half-extent in meters (`0` uses full map bounds or `280m` live default)
+- `-fetch-osm <file.json[.gz]>`: Fetch & compact OpenStreetMap JSON via `ntmaps/city` and exit
+- `-overpass`: Use Overpass QL instead of the NTCloud `/neighborhood` route (auto-enabled when bounds exceed 1.5 km)
+- `-lat <deg>` / `-lon <deg>`: Center coordinates for `-osm` or `-fetch-osm` when using `-radius`
+- `-south <deg>` / `-west <deg>` / `-north <deg>` / `-east <deg>`: Explicit WGS84 bounding box for `-osm` or `-fetch-osm`
 - `-cam <orbit|chase|pov>`: Initial camera mode
+- `-lod <on|tint|off>`: Initial spatial-zone LOD mode (`nt3d.Scene.SetLOD`)
 - `-role <pedestrian|car|motorcycle|vendor>`: Initial tracked actor role
 - `-renderer <gpu|software>`: Rendering backend
 - `-snapshot <file.png>`: Render a `1280x720` PNG after `-steps` ticks and exit
-- `-headless`: Run `-steps` ticks headlessly and print simulation telemetry
+- `-headless`: Run `-steps` ticks headlessly and print simulation + `nt3d.FrameStats` telemetry
 
-### Sampling a New Neighborhood or District
+### Live Neighborhoods & Sampling Districts
 
-Using `nimbleterminal.dev/ntmaps/city`, you can sample either by center + radius (OSM v0.6 Map API up to 750m radius, or Overpass for larger radii):
+Jump directly into any real-world neighborhood via NTCloud geocoding + `/v1/geo/neighborhood`:
 
 ```sh
-go run . -fetch-osm neighborhood.json -lat 40.7415 -lon -73.9892 -radius 280
+go run . -place "Union Square, NYC"
+go run . -osm -lat 40.7308 -lon -73.9973 -radius 320
 ```
 
-Or sample an explicit bounding box (such as Midtown Manhattan from 14th St to 59th St) via Overpass and `city.CompactJSON`:
+Or save a compacted neighborhood/district extract offline via `ntmaps/city` (cached NTCloud `/neighborhood` up to 750m radius, or Overpass QL for multi-kilometer districts):
 
 ```sh
-go run . -fetch-osm midtown.json -overpass -south 40.7350 -west -74.0000 -north 40.7650 -east -73.9700
-go run . -map midtown.json -radius 400
+go run . -fetch-osm neighborhood.json -place "Flatiron Building, NYC" -radius 280
+go run . -fetch-osm midtown.json.gz -overpass -south 40.7350 -west -74.0000 -north 40.7650 -east -73.9700
+go run . -map midtown.json.gz
 ```
 
 ### Controls
@@ -54,6 +60,7 @@ go run . -map midtown.json -radius 400
 - `e`: Spawn a new stationary Vendor Stall
 - `p`: Toggle A* path line overlay
 - `t`: Toggle cel-shaded Toon style & outlines
+- `g`: Cycle spatial-zone LOD mode (`LOD-ON` -> `LOD-TINT` emerald/amber/coral debug -> `LOD-OFF`)
 - `m`: Cycle renderer (`WebGPU` / `Software` / `Wireframe`)
 - `space`: Pause / resume (`n` to single-step)
 - `q` / `ctrl+c`: Quit

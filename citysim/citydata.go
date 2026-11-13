@@ -12,6 +12,8 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	nt3dmath "nimbleterminal.dev/nt3d/math"
 	"nimbleterminal.dev/ntactor"
 	"nimbleterminal.dev/ntmaps/city"
+	"nimbleterminal.dev/ntmaps/geocode"
 )
 
 //go:embed neighborhood.json
@@ -113,10 +116,96 @@ type CityMap struct {
 	Zones              []CityZone
 }
 
-// FetchAndCompactOSM downloads OpenStreetMap elements for bounds (using the OSM Map API v0.6
-// for <=1.5 km neighborhoods or Overpass QL for larger bounding boxes or when useOverpass is true)
+const citysimUserAgent = "ntplaygrounds-citysim/1.0 (+https://nimbleterminal.dev)"
+
+// DefaultGeoURL returns the configured NTCloud geo service root, ending in /v1/geo.
+func DefaultGeoURL() string {
+	if v := os.Getenv("NTMAPS_GEO_URL"); v != "" {
+		return v
+	}
+	return city.NTCloudBaseURL
+}
+
+// GeoToken reads optional native NTCloud credentials (omitted in WASM/browser builds).
+func GeoToken() string {
+	if runtime.GOOS == "js" {
+		return ""
+	}
+	return os.Getenv("NTCLOUD_TOKEN")
+}
+
+// ResolvePlace forward-geocodes a free-form place query using NTCloud geocoding.
+func ResolvePlace(ctx context.Context, geoURL, query string) (Coordinate, string, error) {
+	if geoURL == "" {
+		geoURL = DefaultGeoURL()
+	}
+	endpoint := os.Getenv("NTMAPS_GEOCODER_URL")
+	if endpoint == "" {
+		endpoint = strings.TrimRight(geoURL, "/") + "/search"
+	}
+	gc := &geocode.NTCloud{
+		Endpoint:  endpoint,
+		Token:     GeoToken(),
+		UserAgent: citysimUserAgent,
+	}
+	res, err := gc.Geocode(ctx, query)
+	if err != nil {
+		return Coordinate{}, "", err
+	}
+	return Coordinate{Lat: res.Lat, Lon: res.Lng}, res.Name, nil
+}
+
+// LoadLiveNeighborhood downloads a live neighborhood Dataset via NTCloud (for <=1.5km bounds)
+// or Overpass (for larger extracts or when useOverpass is true) and compiles a CityMap.
+func LoadLiveNeighborhood(ctx context.Context, geoURL string, bounds Bounds, useOverpass bool, label string) (*CityMap, error) {
+	if err := bounds.Validate(); err != nil {
+		return nil, err
+	}
+	proj := city.Projection{Origin: bounds.Center()}
+	rx, ry := proj.Project(Coordinate{Lat: bounds.North, Lon: bounds.East})
+	if rx > 750 || ry > 750 {
+		useOverpass = true
+	}
+
+	var (
+		dataset city.Dataset
+		err     error
+	)
+	if useOverpass {
+		endpoints := []string{
+			"https://overpass.private.coffee/api/interpreter",
+			"https://overpass-api.de/api/interpreter",
+			"https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+		}
+		for _, ep := range endpoints {
+			c := city.Client{OverpassEndpoint: ep}
+			dataset, err = c.FetchOverpass(ctx, bounds)
+			if err == nil {
+				break
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		c := city.NewNTCloudClient(geoURL, GeoToken())
+		dataset, err = c.Fetch(ctx, bounds)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if label != "" {
+		dataset.Name = label
+	} else if dataset.Name == "" {
+		dataset.Name = "OpenStreetMap Neighborhood"
+	}
+	return BuildCityFromDataset(dataset, 0)
+}
+
+// FetchAndCompactOSM downloads OpenStreetMap elements for bounds (using the cached NTCloud
+// neighborhood route for <=1.5 km neighborhoods or Overpass QL for larger bounding boxes)
 // and compacts them via city.CompactJSON.
-func FetchAndCompactOSM(ctx context.Context, bounds Bounds, useOverpass bool) ([]byte, error) {
+func FetchAndCompactOSM(ctx context.Context, geoURL string, bounds Bounds, useOverpass bool) ([]byte, error) {
 	if err := bounds.Validate(); err != nil {
 		return nil, err
 	}
@@ -143,7 +232,9 @@ func FetchAndCompactOSM(ctx context.Context, bounds Bounds, useOverpass bool) ([
 				continue
 			}
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-			req.Header.Set("User-Agent", "ntplaygrounds-citysim/1.0 (+https://nimbleterminal.dev)")
+			if runtime.GOOS != "js" {
+				req.Header.Set("User-Agent", citysimUserAgent)
+			}
 			req.Header.Set("Accept", "application/json")
 			resp, err := client.Do(req)
 			if err != nil {
@@ -167,13 +258,25 @@ func FetchAndCompactOSM(ctx context.Context, bounds Bounds, useOverpass bool) ([
 		return nil, lastErr
 	}
 
-	u := fmt.Sprintf("https://api.openstreetmap.org/api/0.6/map.json?bbox=%.7f,%.7f,%.7f,%.7f",
-		bounds.West, bounds.South, bounds.East, bounds.North)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	ntClient := city.NewNTCloudClient(geoURL, GeoToken())
+	u, err := url.Parse(ntClient.Endpoint)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "ntplaygrounds-citysim/1.0 (+https://nimbleterminal.dev)")
+	q := u.Query()
+	q.Set("bbox", fmt.Sprintf("%.7f,%.7f,%.7f,%.7f", bounds.West, bounds.South, bounds.East, bounds.North))
+	u.RawQuery = q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	if runtime.GOOS != "js" {
+		req.Header.Set("User-Agent", citysimUserAgent)
+	}
+	if ntClient.Token != "" {
+		req.Header.Set("Authorization", "Bearer "+ntClient.Token)
+	}
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := client.Do(req)
@@ -223,7 +326,12 @@ func DecodeCity(r io.Reader, fallbackBounds Bounds, halfExtent float64) (*CityMa
 			return nil, fmt.Errorf("citysim: decode OSM JSON: %w", err)
 		}
 	}
+	return BuildCityFromDataset(dataset, halfExtent)
+}
 
+// BuildCityFromDataset compiles a decoded city.Dataset into extruded 3D geometry,
+// topological street/sidewalk/crosswalk layers, and spatial/LOD zones.
+func BuildCityFromDataset(dataset city.Dataset, halfExtent float64) (*CityMap, error) {
 	if halfExtent > 0 {
 		if cropped, err := city.Around(dataset.Bounds.Center(), halfExtent); err == nil {
 			dataset.Bounds = Bounds{

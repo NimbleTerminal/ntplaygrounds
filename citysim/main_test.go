@@ -4,8 +4,13 @@ package main
 
 import (
 	"bytes"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	tea "charm.land/bubbletea/v2"
 )
 
 func TestCityMapAndNavRules(t *testing.T) {
@@ -61,13 +66,89 @@ func TestCityMapAndNavRules(t *testing.T) {
 func TestHeadlessAndCameraModes(t *testing.T) {
 	for _, mode := range []string{"orbit", "chase", "pov"} {
 		var stdout, stderr bytes.Buffer
-		code := run([]string{"-headless", "-steps", "20", "-cam", mode, "-role", "car"}, &stdout, &stderr)
+		code := run([]string{"-headless", "-steps", "20", "-cam", mode, "-lod", "tint", "-role", "car"}, &stdout, &stderr)
 		if code != 0 {
 			t.Fatalf("run(-cam %s) failed with code %d: %s", mode, code, stderr.String())
 		}
 		out := stdout.String()
-		if !strings.Contains(out, "CitySim") || !strings.Contains(out, "Snapshot") {
+		if !strings.Contains(out, "CitySim") || !strings.Contains(out, "Snapshot") || !strings.Contains(out, "LOD-TINT · drawn=") {
 			t.Fatalf("unexpected output for mode %s:\n%s", mode, out)
 		}
+	}
+}
+
+func TestNTCloudGeocodeAndLiveNeighborhood(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/geo/search", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("q") == "" {
+			http.Error(w, "missing q", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"lat":40.7415,"lon":-73.9892,"label":"Flatiron District, Manhattan, NYC","name":"Flatiron"}]}`))
+	})
+	mux.HandleFunc("/v1/geo/neighborhood", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("bbox") == "" {
+			http.Error(w, "missing bbox", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(bundledNeighborhoodJSON)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"-headless",
+		"-steps", "10",
+		"-place", "Flatiron, NYC",
+		"-geo-url", srv.URL + "/v1/geo",
+		"-lod", "off",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("run(-place) failed with code %d: %s", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "LOD-OFF · drawn=") {
+		t.Fatalf("expected LOD-OFF FrameStats in output, got:\n%s", out)
+	}
+}
+
+func TestOrbitXDirection(t *testing.T) {
+	cm, err := LoadBundledCity(0)
+	if err != nil {
+		t.Fatalf("LoadBundledCity: %v", err)
+	}
+	m, err := newCitySimModel(42, cm, 0)
+	if err != nil {
+		t.Fatalf("newCitySimModel: %v", err)
+	}
+	defer m.close()
+
+	// Populate bubblezone bounds so mouse events inside the viewport are recognized.
+	_ = m.View()
+
+	b0 := m.view.Camera().Beta
+	m.Update(tea.KeyPressMsg{Code: 'h', Text: "h"})
+	bLeft := m.view.Camera().Beta
+	if d := math.Remainder(bLeft-b0, 360); math.Abs(d - -8) > 1e-6 {
+		t.Fatalf("expected 'h'/left to orbit Beta by -8°, got delta %.2f (%.2f -> %.2f)", d, b0, bLeft)
+	}
+
+	m.Update(tea.KeyPressMsg{Code: 'l', Text: "l"})
+	bRight := m.view.Camera().Beta
+	if d := math.Remainder(bRight-bLeft, 360); math.Abs(d-8) > 1e-6 {
+		t.Fatalf("expected 'l'/right to orbit Beta by +8°, got delta %.2f (%.2f -> %.2f)", d, bLeft, bRight)
+	}
+
+	// Dragging the mouse right (+5 cells) should decrease Beta (-10°) so the city follows the cursor right.
+	bBeforeDrag := m.view.Camera().Beta
+	m.Update(tea.MouseClickMsg{X: 10, Y: 10, Button: tea.MouseLeft})
+	m.Update(tea.MouseMotionMsg{X: 15, Y: 10, Button: tea.MouseLeft})
+	m.Update(tea.MouseReleaseMsg{X: 15, Y: 10, Button: tea.MouseLeft})
+	bAfterDrag := m.view.Camera().Beta
+	if d := math.Remainder(bAfterDrag-bBeforeDrag, 360); math.Abs(d - -10) > 1e-6 {
+		t.Fatalf("expected dragging right (+5 cells) to orbit Beta by -10°, got delta %.2f (%.2f -> %.2f)", d, bBeforeDrag, bAfterDrag)
 	}
 }

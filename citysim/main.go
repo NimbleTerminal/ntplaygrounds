@@ -84,15 +84,17 @@ type citySimModel struct {
 	view       *nt3dwidget.Model
 	zones      *zone.Manager
 
-	camMode      CameraMode
-	orbitCam     nt3d.Camera
-	selectedID   ntactor.ActorID
-	roleFilter   ActorRole
-	lookYawDeg   float64
-	lookPitchDeg float64
-	paused       bool
-	closed       bool
-	width        int
+	camMode       CameraMode
+	orbitCam      nt3d.Camera
+	selectedID    ntactor.ActorID
+	roleFilter    ActorRole
+	lookYawDeg    float64
+	lookPitchDeg  float64
+	lastMouseX    int
+	mouseDragging bool
+	paused        bool
+	closed        bool
+	width         int
 }
 
 func sanitizeOrbitCamera(cam nt3d.Camera) nt3d.Camera {
@@ -123,23 +125,7 @@ func defaultOrbitCamera(halfExtent float64) nt3d.Camera {
 	return sanitizeOrbitCamera(cam)
 }
 
-func newCitySimModel(seed uint64, mapPath string, radius float64) (*citySimModel, error) {
-	var (
-		cm  *CityMap
-		err error
-	)
-	if mapPath != "" {
-		raw, readErr := os.ReadFile(mapPath)
-		if readErr != nil {
-			return nil, readErr
-		}
-		cm, err = DecodeCity(bytes.NewReader(raw), DefaultBounds(), radius)
-	} else {
-		cm, err = LoadBundledCity(radius)
-	}
-	if err != nil {
-		return nil, err
-	}
+func newCitySimModel(seed uint64, cm *CityMap, radius float64) (*citySimModel, error) {
 	nav := BuildCityNav(cm)
 	sim := NewCitySim(seed, cm, nav)
 	live := ntactor.NewLiveDriver(ntactor.LiveConfig{
@@ -180,6 +166,10 @@ func newCitySimModel(seed uint64, mapPath string, radius float64) (*citySimModel
 		nt3dwidget.WithFrameDecorator(func(f *nt3d.Frame) {
 			f.Lighting = cityLighting
 			f.Background = citySkyColor
+			if cm.HalfExtent > 400 {
+				f.Fog = nt3d.Fog{Near: 550, Far: 1900}
+			}
+			adapter.RecordFrameStats(f.Stats())
 		}),
 	)
 
@@ -208,6 +198,7 @@ func (m *citySimModel) Help() []key.Binding {
 		bindKey("+Vendor", "e"),
 		bindKey("Paths", "p"),
 		bindKey("Toon", "t"),
+		bindKey("LOD", "g"),
 		bindKey("Renderer", "m"),
 		bindKey("Pause", "space", " "),
 		bindKey("Quit", "q", "ctrl+c"),
@@ -239,7 +230,6 @@ func (m *citySimModel) stepOnce() {
 
 func (m *citySimModel) syncCameraToSelected() tea.Cmd {
 	if m.camMode == CamModeOrbit {
-		m.adapter.UpdateZoneLODs(m.view.Camera(), m.camMode)
 		return nil
 	}
 	act := m.sim.World.ActorByID(m.selectedID)
@@ -247,7 +237,6 @@ func (m *citySimModel) syncCameraToSelected() tea.Cmd {
 		return nil
 	}
 	cam := ComputeActorCamera(m.view.Camera(), m.cityMap, act, m.camMode, m.lookYawDeg, m.lookPitchDeg)
-	m.adapter.UpdateZoneLODs(cam, m.camMode)
 	return m.view.SetCamera(cam)
 }
 
@@ -366,14 +355,12 @@ func (m *citySimModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.adapter.Sync(m.sim, m.selectedID, m.camMode == CamModePOV)
 			if m.camMode == CamModeOrbit {
 				m.orbitCam = sanitizeOrbitCamera(m.orbitCam)
-				m.adapter.UpdateZoneLODs(m.orbitCam, m.camMode)
 				return m, tea.Batch(m.view.SetCamera(m.orbitCam), m.view.Refresh())
 			}
 			return m, tea.Batch(m.syncCameraToSelected(), m.view.Refresh())
 		case "0":
 			m.camMode = CamModeOrbit
 			m.orbitCam = defaultOrbitCamera(m.cityMap.HalfExtent)
-			m.adapter.UpdateZoneLODs(m.orbitCam, m.camMode)
 			m.adapter.Sync(m.sim, m.selectedID, false)
 			return m, tea.Batch(m.view.SetCamera(m.orbitCam), m.view.Refresh())
 		case "]":
@@ -410,14 +397,14 @@ func (m *citySimModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.lookYawDeg += 8
 				return m, m.syncCameraToSelected()
 			}
-			m.orbitCam = sanitizeOrbitCamera(m.view.Camera().Orbit(8, 0))
+			m.orbitCam = sanitizeOrbitCamera(m.view.Camera().Orbit(-8, 0))
 			return m, m.view.SetCamera(m.orbitCam)
 		case "right", "l":
 			if m.camMode != CamModeOrbit {
 				m.lookYawDeg -= 8
 				return m, m.syncCameraToSelected()
 			}
-			m.orbitCam = sanitizeOrbitCamera(m.view.Camera().Orbit(-8, 0))
+			m.orbitCam = sanitizeOrbitCamera(m.view.Camera().Orbit(8, 0))
 			return m, m.view.SetCamera(m.orbitCam)
 		case "up", "k":
 			if m.camMode != CamModeOrbit {
@@ -452,6 +439,10 @@ func (m *citySimModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.adapter.OutlinesOn = m.adapter.ToonOn
 			_ = m.adapter.ApplyStyle()
 			return m, m.view.Refresh()
+		case "g":
+			m.adapter.LODMode = (m.adapter.LODMode + 1) % 3
+			_ = m.adapter.ApplyStyle()
+			return m, m.view.Refresh()
 		case "b":
 			m.liveDriver.PushEvent(ntactor.Event{Kind: "beacon"})
 			m.stepOnce()
@@ -466,13 +457,33 @@ func (m *citySimModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// In Orbit mode, forward mouse drag/wheel events to nt3dwidget.
+	// In Orbit mode, forward mouse drag/wheel events to nt3dwidget, correcting
+	// horizontal turntable azimuth (-dx*2) so dragging right pulls the scene right.
 	if m.camMode == CamModeOrbit {
-		prevDist := m.view.Camera().Distance
+		prevCam := m.view.Camera()
+		var dragDX int
+		switch ev := msg.(type) {
+		case tea.MouseClickMsg:
+			if ev.Button == tea.MouseLeft {
+				m.lastMouseX = ev.X
+				m.mouseDragging = true
+			}
+		case tea.MouseReleaseMsg:
+			m.mouseDragging = false
+		case tea.MouseMotionMsg:
+			if m.mouseDragging {
+				dragDX = ev.X - m.lastMouseX
+				m.lastMouseX = ev.X
+			}
+		}
 		_, cmd := m.view.Update(msg)
-		m.orbitCam = sanitizeOrbitCamera(m.view.Camera())
-		m.adapter.UpdateZoneLODs(m.orbitCam, m.camMode)
-		if m.orbitCam.Distance != prevDist {
+		afterCam := m.view.Camera()
+		m.orbitCam = sanitizeOrbitCamera(afterCam)
+		if motion, ok := msg.(tea.MouseMotionMsg); ok && m.mouseDragging && dragDX != 0 && motion.Mod&tea.ModShift == 0 && afterCam.Beta != prevCam.Beta {
+			m.orbitCam = sanitizeOrbitCamera(prevCam.Orbit(-float64(dragDX)*2, afterCam.Alpha-prevCam.Alpha))
+			return m, tea.Batch(cmd, m.view.SetCamera(m.orbitCam))
+		}
+		if m.orbitCam.Distance != prevCam.Distance {
 			return m, tea.Batch(cmd, m.view.SetCamera(m.orbitCam))
 		}
 		return m, cmd
@@ -498,16 +509,17 @@ func (m *citySimModel) SummaryLine() string {
 	if m.paused {
 		state = "PAUSED"
 	}
-	c := m.adapter.LODCounts
-	activeZones := c[ZoneLOD0] + c[ZoneLOD1] + c[ZoneLOD2]
-	return fmt.Sprintf("CitySim [%s · %s] · tick=%d · bldgs=%d · zones=%d/%d (lod=%d/%d/%d) · peds=%d (jaywalking=%d) · cars=%d · motos=%d · vendors=%d · renderer=%s",
+	statsPart := fmt.Sprintf("zones=%d (%s)", len(m.cityMap.Zones), m.adapter.LODMode)
+	if fs, ok := m.adapter.LastFrameStats(); ok {
+		statsPart = fmt.Sprintf("zones=%d (%s · drawn=%d/%d · batches=%d · tris=%.1fk)",
+			len(m.cityMap.Zones), m.adapter.LODMode, fs.DrawnInstances, fs.Instances, fs.Batches, float64(fs.Triangles)/1000.0)
+	}
+	return fmt.Sprintf("CitySim [%s · %s] · tick=%d · bldgs=%d · %s · peds=%d (jaywalking=%d) · cars=%d · motos=%d · vendors=%d · renderer=%s",
 		state,
 		m.camMode,
 		w.TickCount(),
 		len(m.cityMap.Buildings),
-		activeZones,
-		len(m.cityMap.Zones),
-		c[ZoneLOD0], c[ZoneLOD1], c[ZoneLOD2],
+		statsPart,
 		len(peds),
 		jaywalkers,
 		len(w.FindByTag(string(RoleCar))),
@@ -555,7 +567,7 @@ func (m *citySimModel) View() tea.View {
 	lines := []string{
 		m.SummaryLine(),
 		m.SelectedActorLine(),
-		"v: camera (Orbit/Chase/POV) · [/]: prev/next actor · 1:ped 2:car 3:moto 4:vendor · click/b: street event · e: +vendor · p: paths · t: toon · m: renderer · space: pause · q: quit",
+		"v: camera (Orbit/Chase/POV) · [/]: prev/next actor · 1:ped 2:car 3:moto 4:vendor · click/b: street event · e: +vendor · p: paths · t: toon · g: LOD · m: renderer · space: pause · q: quit",
 	}
 	v.Content = m.zones.Scan(v.Content + "\n" + strings.Join(lines, "\n"))
 	v.AltScreen = true
@@ -566,53 +578,73 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
+func resolveBoundsFlags(lat, lon, south, west, north, east, radius float64, defaultRadius float64) (Bounds, error) {
+	if south != 0 || west != 0 || north != 0 || east != 0 {
+		b := Bounds{South: south, West: west, North: north, East: east}
+		return b, b.Validate()
+	}
+	r := radius
+	if r <= 20 {
+		r = defaultRadius
+	}
+	b := BoundsAround(Coordinate{Lat: lat, Lon: lon}, r)
+	return b, b.Validate()
+}
+
 func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("citysim", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	seed := fs.Uint64("seed", 42, "deterministic simulation seed")
-	mapFile := fs.String("map", "", "optional path to OSM JSON file (defaults to embedded neighborhood.json)")
-	radius := fs.Float64("radius", 0, "optional city crop half-extent in meters (0 uses full map bounds)")
+	mapFile := fs.String("map", "", "optional path to OSM JSON/.json.gz file (defaults to embedded neighborhood.json)")
+	osmLive := fs.Bool("osm", false, "load live neighborhood from NTCloud / Overpass instead of embedded neighborhood.json")
+	place := fs.String("place", "", "resolve center coordinates from a place name via NTCloud geocoding (e.g. 'Union Square, NYC')")
+	geoURL := fs.String("geo-url", DefaultGeoURL(), "NTCloud geo service root (ending in /v1/geo)")
+	radius := fs.Float64("radius", 0, "optional city crop or live sample half-extent in meters (0 uses full map bounds or 280m live default)")
 	fetchOSM := fs.String("fetch-osm", "", "fetch & compact OpenStreetMap JSON to path (e.g. neighborhood.json) and exit")
-	overpass := fs.Bool("overpass", false, "use Overpass API for -fetch-osm (automatically enabled for >1.5km bounds)")
-	latFlag := fs.Float64("lat", 40.7415, "center latitude for -fetch-osm (default: Flatiron / Madison Sq, NYC)")
-	lonFlag := fs.Float64("lon", -73.9892, "center longitude for -fetch-osm (default: Flatiron / Madison Sq, NYC)")
-	southFlag := fs.Float64("south", 0, "explicit south latitude for -fetch-osm bounding box")
-	westFlag := fs.Float64("west", 0, "explicit west longitude for -fetch-osm bounding box")
-	northFlag := fs.Float64("north", 0, "explicit north latitude for -fetch-osm bounding box")
-	eastFlag := fs.Float64("east", 0, "explicit east longitude for -fetch-osm bounding box")
+	overpass := fs.Bool("overpass", false, "use Overpass API instead of NTCloud neighborhood route (auto-enabled for >1.5km bounds)")
+	latFlag := fs.Float64("lat", 40.7415, "center latitude for -osm / -fetch-osm (default: Flatiron / Madison Sq, NYC)")
+	lonFlag := fs.Float64("lon", -73.9892, "center longitude for -osm / -fetch-osm (default: Flatiron / Madison Sq, NYC)")
+	southFlag := fs.Float64("south", 0, "explicit south latitude for -osm / -fetch-osm bounding box")
+	westFlag := fs.Float64("west", 0, "explicit west longitude for -osm / -fetch-osm bounding box")
+	northFlag := fs.Float64("north", 0, "explicit north latitude for -osm / -fetch-osm bounding box")
+	eastFlag := fs.Float64("east", 0, "explicit east longitude for -osm / -fetch-osm bounding box")
 	snapshot := fs.String("snapshot", "", "save a 1280x720 PNG snapshot and exit")
 	headless := fs.Bool("headless", false, "run headlessly for -steps ticks and print summary")
 	steps := fs.Int("steps", 60, "ticks to advance in -snapshot or -headless mode")
 	camFlag := fs.String("cam", "orbit", "initial camera mode: orbit, chase, or pov")
+	lodFlag := fs.String("lod", "on", "initial LOD mode: on, tint, or off")
 	roleFlag := fs.String("role", "", "select initial actor role: pedestrian, car, motorcycle, or vendor")
 	rendererFlag := fs.String("renderer", "gpu", "renderer: gpu or software")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
 
+	var placeLabel string
+	if strings.TrimSpace(*place) != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		coord, label, err := ResolvePlace(ctx, *geoURL, *place)
+		cancel()
+		if err != nil {
+			fmt.Fprintf(stderr, "geocode %q: %v\n", *place, err)
+			return 1
+		}
+		*latFlag = coord.Lat
+		*lonFlag = coord.Lon
+		placeLabel = label
+		if *fetchOSM == "" && *mapFile == "" {
+			*osmLive = true
+		}
+	}
+
 	if *fetchOSM != "" {
-		var bounds Bounds
-		if *southFlag != 0 || *westFlag != 0 || *northFlag != 0 || *eastFlag != 0 {
-			bounds = Bounds{
-				South: *southFlag,
-				West:  *westFlag,
-				North: *northFlag,
-				East:  *eastFlag,
-			}
-			if err := bounds.Validate(); err != nil {
-				fmt.Fprintln(stderr, err)
-				return 1
-			}
-		} else {
-			sampleRadius := *radius
-			if sampleRadius <= 20 {
-				sampleRadius = 280
-			}
-			bounds = BoundsAround(Coordinate{Lat: *latFlag, Lon: *lonFlag}, sampleRadius)
+		bounds, err := resolveBoundsFlags(*latFlag, *lonFlag, *southFlag, *westFlag, *northFlag, *eastFlag, *radius, 280)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
-		data, err := FetchAndCompactOSM(ctx, bounds, *overpass)
+		data, err := FetchAndCompactOSM(ctx, *geoURL, bounds, *overpass)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
@@ -645,7 +677,35 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	m, err := newCitySimModel(*seed, *mapFile, *radius)
+	var (
+		cm  *CityMap
+		err error
+	)
+	switch {
+	case *osmLive:
+		bounds, bErr := resolveBoundsFlags(*latFlag, *lonFlag, *southFlag, *westFlag, *northFlag, *eastFlag, *radius, 280)
+		if bErr != nil {
+			fmt.Fprintln(stderr, bErr)
+			return 1
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		cm, err = LoadLiveNeighborhood(ctx, *geoURL, bounds, *overpass, placeLabel)
+		cancel()
+	case *mapFile != "":
+		var raw []byte
+		raw, err = os.ReadFile(*mapFile)
+		if err == nil {
+			cm, err = DecodeCity(bytes.NewReader(raw), DefaultBounds(), *radius)
+		}
+	default:
+		cm, err = LoadBundledCity(*radius)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+
+	m, err := newCitySimModel(*seed, cm, *radius)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -654,6 +714,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	if *rendererFlag == "software" {
 		_ = m.view.SetRenderMode(nt3d.Software)
+	}
+	switch strings.ToLower(*lodFlag) {
+	case "tint":
+		m.adapter.LODMode = LODModeTint
+		_ = m.adapter.ApplyStyle()
+	case "off":
+		m.adapter.LODMode = LODModeOff
+		_ = m.adapter.ApplyStyle()
 	}
 	if *roleFlag != "" {
 		m.selectRole(ActorRole(*roleFlag))
