@@ -84,23 +84,21 @@ type citySimModel struct {
 	view       *nt3dwidget.Model
 	zones      *zone.Manager
 
-	camMode       CameraMode
-	orbitCam      nt3d.Camera
-	selectedID    ntactor.ActorID
-	roleFilter    ActorRole
-	lookYawDeg    float64
-	lookPitchDeg  float64
-	lastMouseX    int
-	mouseDragging bool
-	paused        bool
-	closed        bool
-	width         int
+	camMode      CameraMode
+	orbitCam     nt3d.Camera
+	selectedID   ntactor.ActorID
+	roleFilter   ActorRole
+	lookYawDeg   float64
+	lookPitchDeg float64
+	paused       bool
+	closed       bool
+	width        int
 }
 
 func sanitizeOrbitCamera(cam nt3d.Camera) nt3d.Camera {
 	cam.Projection = nt3d.Perspective
-	if cam.YFOV == 0 {
-		cam.YFOV = 60 * math.Pi / 180
+	if cam.FOV == 0 {
+		cam.FOV = 60
 	}
 	cam.Near = 0
 	cam.Far = 0
@@ -109,8 +107,8 @@ func sanitizeOrbitCamera(cam nt3d.Camera) nt3d.Camera {
 
 func defaultOrbitCamera(halfExtent float64) nt3d.Camera {
 	cam := nt3d.DefaultCamera()
-	cam.Alpha = 38
-	cam.Beta = -64
+	cam.Elevation = 38
+	cam.Azimuth = -64
 	cam.Distance = 130
 	switch {
 	case halfExtent > 800:
@@ -457,32 +455,11 @@ func (m *citySimModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// In Orbit mode, forward mouse drag/wheel events to nt3dwidget, correcting
-	// horizontal turntable azimuth (-dx*2) so dragging right pulls the scene right.
+	// The widget handles orbit dragging, panning and zooming.
 	if m.camMode == CamModeOrbit {
 		prevCam := m.view.Camera()
-		var dragDX int
-		switch ev := msg.(type) {
-		case tea.MouseClickMsg:
-			if ev.Button == tea.MouseLeft {
-				m.lastMouseX = ev.X
-				m.mouseDragging = true
-			}
-		case tea.MouseReleaseMsg:
-			m.mouseDragging = false
-		case tea.MouseMotionMsg:
-			if m.mouseDragging {
-				dragDX = ev.X - m.lastMouseX
-				m.lastMouseX = ev.X
-			}
-		}
 		_, cmd := m.view.Update(msg)
-		afterCam := m.view.Camera()
-		m.orbitCam = sanitizeOrbitCamera(afterCam)
-		if motion, ok := msg.(tea.MouseMotionMsg); ok && m.mouseDragging && dragDX != 0 && motion.Mod&tea.ModShift == 0 && afterCam.Beta != prevCam.Beta {
-			m.orbitCam = sanitizeOrbitCamera(prevCam.Orbit(-float64(dragDX)*2, afterCam.Alpha-prevCam.Alpha))
-			return m, tea.Batch(cmd, m.view.SetCamera(m.orbitCam))
-		}
+		m.orbitCam = sanitizeOrbitCamera(m.view.Camera())
 		if m.orbitCam.Distance != prevCam.Distance {
 			return m, tea.Batch(cmd, m.view.SetCamera(m.orbitCam))
 		}

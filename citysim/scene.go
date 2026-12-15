@@ -346,7 +346,7 @@ func (a *CitySceneAdapter) applyZoneLODs() error {
 				if err := a.scene.SetNodeShared(ch.bldgNode, ch.bldgNearShared); err != nil {
 					return err
 				}
-				if err := a.scene.SetOutline(ch.bldgNode, ink); err != nil {
+				if err := a.scene.ApplyOutline(ch.bldgNode, ink); err != nil {
 					return err
 				}
 			}
@@ -457,17 +457,17 @@ func (a *CitySceneAdapter) toonStyle(rim float32) nt3d.ToonStyle {
 
 // ApplyStyle updates the cel-shading (toon), outline/crease styles, and zone LODs on the scene.
 func (a *CitySceneAdapter) ApplyStyle() error {
-	if err := a.scene.SetToon(nt3d.Root, a.toonStyle(0)); err != nil {
+	if err := a.scene.ApplyToon(nt3d.Root, a.toonStyle(0)); err != nil {
 		return err
 	}
-	if err := a.scene.SetToon(a.actorsGroup, a.toonStyle(0.28)); err != nil {
+	if err := a.scene.ApplyToon(a.actorsGroup, a.toonStyle(0.28)); err != nil {
 		return err
 	}
 	var ink nt3d.OutlineStyle
 	if a.OutlinesOn {
 		ink = nt3d.OutlineStyle{Width: 2, Color: cityInkColor, Crease: 30}
 	}
-	if err := a.scene.SetOutline(a.actorsGroup, ink); err != nil {
+	if err := a.scene.ApplyOutline(a.actorsGroup, ink); err != nil {
 		return err
 	}
 	return a.applyZoneLODs()
@@ -493,14 +493,14 @@ func (a *CitySceneAdapter) Sync(sim *CitySim, selectedID ntactor.ActorID, hideMa
 				continue
 			}
 			_ = a.scene.SetNodeShared(node, sg)
-			_ = a.scene.SetToon(node, a.toonStyle(0.28))
+			_ = a.scene.ApplyToon(node, a.toonStyle(0.28))
 			a.actorNodes[act.ID] = node
 			a.nodeToActor[node] = act.ID
 			a.actorVariant[act.ID] = variant
 		} else if a.actorVariant[act.ID] != variant {
 			sg := a.sharedForVariant(variant, st)
 			_ = a.scene.SetNodeShared(node, sg)
-			_ = a.scene.SetToon(node, a.toonStyle(0.28))
+			_ = a.scene.ApplyToon(node, a.toonStyle(0.28))
 			a.actorVariant[act.ID] = variant
 		}
 
@@ -694,7 +694,7 @@ func ComputeActorCamera(base nt3d.Camera, cm *CityMap, act *ntactor.Actor, mode 
 		}
 		target := pos.Add(horizFwd.Scale(8.0)).Add(nt3dmath.Vec3{Z: 1.8})
 		cam = cam.LookDirection(eye, target.Sub(eye))
-		cam.YFOV = 62 * math.Pi / 180
+		cam.FOV = 62
 		cam.Near = 0.8
 		cam.Far = 2500
 		return cam
@@ -720,7 +720,7 @@ func ComputeActorCamera(base nt3d.Camera, cm *CityMap, act *ntactor.Actor, mode 
 	bodyFwd := nt3dmath.Vec3{X: float32(math.Cos(heading)), Y: float32(math.Sin(heading)), Z: 0}
 	eye := pos.Add(bodyFwd.Scale(forwardClearance)).Add(nt3dmath.Vec3{Z: eyeHeight})
 	cam = cam.LookDirection(eye, fwd)
-	cam.YFOV = 68 * math.Pi / 180
+	cam.FOV = 68
 	cam.Near = 0.5
 	cam.Far = 2500
 	return cam

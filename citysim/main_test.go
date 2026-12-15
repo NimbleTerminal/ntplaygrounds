@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -126,29 +127,36 @@ func TestOrbitXDirection(t *testing.T) {
 	}
 	defer m.close()
 
-	// Populate bubblezone bounds so mouse events inside the viewport are recognized.
-	_ = m.View()
+	// Bubblezone processes bounds asynchronously. Wait for the marker
+	// after the viewport before sending mouse events.
+	m.zones.Scan(m.view.View().Content + "\n" + m.zones.Mark("ready", "x"))
+	for deadline := time.Now().Add(time.Second); m.zones.Get("ready") == nil; {
+		if time.Now().After(deadline) {
+			t.Fatal("viewport bounds were not registered")
+		}
+		time.Sleep(time.Millisecond)
+	}
 
-	b0 := m.view.Camera().Beta
+	b0 := m.view.Camera().Azimuth
 	m.Update(tea.KeyPressMsg{Code: 'h', Text: "h"})
-	bLeft := m.view.Camera().Beta
+	bLeft := m.view.Camera().Azimuth
 	if d := math.Remainder(bLeft-b0, 360); math.Abs(d - -8) > 1e-6 {
-		t.Fatalf("expected 'h'/left to orbit Beta by -8°, got delta %.2f (%.2f -> %.2f)", d, b0, bLeft)
+		t.Fatalf("expected 'h'/left to orbit azimuth by -8°, got delta %.2f (%.2f -> %.2f)", d, b0, bLeft)
 	}
 
 	m.Update(tea.KeyPressMsg{Code: 'l', Text: "l"})
-	bRight := m.view.Camera().Beta
+	bRight := m.view.Camera().Azimuth
 	if d := math.Remainder(bRight-bLeft, 360); math.Abs(d-8) > 1e-6 {
-		t.Fatalf("expected 'l'/right to orbit Beta by +8°, got delta %.2f (%.2f -> %.2f)", d, bLeft, bRight)
+		t.Fatalf("expected 'l'/right to orbit azimuth by +8°, got delta %.2f (%.2f -> %.2f)", d, bLeft, bRight)
 	}
 
-	// Dragging the mouse right (+5 cells) should decrease Beta (-10°) so the city follows the cursor right.
-	bBeforeDrag := m.view.Camera().Beta
+	// Dragging the mouse right (+5 cells) should decrease azimuth (-10°) so the city follows the cursor right.
+	bBeforeDrag := m.view.Camera().Azimuth
 	m.Update(tea.MouseClickMsg{X: 10, Y: 10, Button: tea.MouseLeft})
 	m.Update(tea.MouseMotionMsg{X: 15, Y: 10, Button: tea.MouseLeft})
 	m.Update(tea.MouseReleaseMsg{X: 15, Y: 10, Button: tea.MouseLeft})
-	bAfterDrag := m.view.Camera().Beta
+	bAfterDrag := m.view.Camera().Azimuth
 	if d := math.Remainder(bAfterDrag-bBeforeDrag, 360); math.Abs(d - -10) > 1e-6 {
-		t.Fatalf("expected dragging right (+5 cells) to orbit Beta by -10°, got delta %.2f (%.2f -> %.2f)", d, bBeforeDrag, bAfterDrag)
+		t.Fatalf("expected dragging right (+5 cells) to orbit azimuth by -10°, got delta %.2f (%.2f -> %.2f)", d, bBeforeDrag, bAfterDrag)
 	}
 }

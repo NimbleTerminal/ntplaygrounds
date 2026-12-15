@@ -28,9 +28,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: citysim/go.mod
-          cache-dependency-path: |
-            citysim/go.sum
-            wasm.work.sum
+          cache-dependency-path: citysim/go.sum
       - uses: actions/setup-node@v7
         with:
           node-version: '24'
@@ -38,7 +36,7 @@ jobs:
         run: |
           mkdir -p web/demos
           for demo in citysim; do
-            GOWORK="$PWD/wasm.work" GOARCH=wasm GOOS=js CGO_ENABLED=0 go -C "${demo}" build -o "../web/demos/${demo}.wasm" .
+            GOARCH=wasm GOOS=js CGO_ENABLED=0 go -C "${demo}" build -mod=readonly -o "../web/demos/${demo}.wasm" .
           done
       - name: Set up web assets
         run: |

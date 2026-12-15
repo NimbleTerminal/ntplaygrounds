@@ -96,7 +96,7 @@ tasks:
     cmds:
       - mkdir -p web/demos
       - for: [citysim]
-        cmd: GOWORK="{{.ROOT_DIR}}/wasm.work" GOOS=js GOARCH=wasm CGO_ENABLED=0 go -C {{.ITEM}} build -o ../web/demos/{{.ITEM}}.wasm .
+        cmd: GOOS=js GOARCH=wasm CGO_ENABLED=0 go -C {{.ITEM}} build -mod=readonly -o ../web/demos/{{.ITEM}}.wasm .
 
   build-wasm-site:
     desc: 'Assemble the full WASM demo gallery into ./web for local serving or GitHub Pages'
