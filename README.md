@@ -9,6 +9,8 @@ Standalone cross-library demos and interactive playgrounds built on the [NimbleT
 
 [**Try out the live WASM playgrounds in your browser.**](https://nimbleterminal.github.io/ntplaygrounds)
 
+See the [changelog](CHANGELOG.md) for release notes.
+
 ## Playgrounds
 
 | Playground | Description | Libraries |
@@ -16,6 +18,8 @@ Standalone cross-library demos and interactive playgrounds built on the [NimbleT
 | [`citysim`](./citysim) ([Live WASM](https://nimbleterminal.github.io/ntplaygrounds/?demo=citysim)) | 3D neighborhood simulation (Flatiron, NYC) with stationary street vendors, Utility AI pedestrians (sidewalk/crosswalk vs. jaywalk routing), cars, lane-splitting motorcycles, and 1st/3rd-person Actor POV cameras. | `ntactor`, `nt3d`, `ntmaps` (OSM data), `ntpicture`, `booba` |
 
 ## Quickstart
+
+Local builds require Go 1.27 or later.
 
 ```sh
 cd citysim
