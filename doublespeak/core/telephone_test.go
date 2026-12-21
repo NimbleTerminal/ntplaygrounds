@@ -8,6 +8,7 @@ import (
 	"math"
 	"sync"
 	"testing"
+	"time"
 
 	"nimbleterminal.dev/ntspeech"
 	"nimbleterminal.dev/ntspeech/fake"
@@ -115,5 +116,25 @@ func TestTelephoneCanceled(t *testing.T) {
 	}
 	if len(res) != 1 {
 		t.Fatalf("got %d rounds, want 1", len(res))
+	}
+}
+
+func TestTelephoneKeepsTimings(t *testing.T) {
+	sp := fake.NewSpeaker(fake.SpeakerOptions{ChunkDelay: 5 * time.Millisecond})
+	l := fake.NewListener(fake.ListenerOptions{AlwaysRecognize: true})
+	rounds := PlanRounds([]EngineSpeaker{{ID: "eng", Speaker: sp}}, CatalogVoices, "lis", l, 1)
+	res, err := Telephone{Rounds: rounds}.Run(context.Background(), "hello nimble terminal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := res[0]
+	if r.Audio.FirstAudioAfter <= 0 || r.Audio.TotalAfter < r.Audio.FirstAudioAfter || r.Audio.AudioDuration <= 0 {
+		t.Fatalf("synthesis timings = %+v", r.Audio)
+	}
+	if r.Transcribe <= 0 {
+		t.Fatalf("Transcribe = %v", r.Transcribe)
+	}
+	if r.Engine != "eng" || r.ListenerID != "lis" {
+		t.Fatalf("engine/listener = %q/%q", r.Engine, r.ListenerID)
 	}
 }

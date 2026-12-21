@@ -11,6 +11,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"nimbleterminal.dev/ntplaygrounds/doublespeak/core"
+	"nimbleterminal.dev/ntspeech"
 )
 
 func ctrlR() tea.KeyPressMsg { return tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl} }
@@ -140,5 +141,73 @@ loop:
 	}
 	if len(runs) != 1 || runs[0] != "spoken sentence" {
 		t.Fatalf("runs started: %q, want just the spoken sentence", runs)
+	}
+}
+
+func timedRound(n int) core.RoundResult {
+	return core.RoundResult{Round: n, Label: "apple·default → apple", Heard: "tea or coffee", Engine: "apple", ListenerID: "apple",
+		Audio:      ntspeech.SynthesisResult{FirstAudioAfter: 140 * time.Millisecond, TotalAfter: 310 * time.Millisecond, AudioDuration: 1940 * time.Millisecond},
+		Transcribe: 220 * time.Millisecond}
+}
+
+func TestTelephoneViewShowsLatency(t *testing.T) {
+	m := New(Options{Mode: "telephone"})
+	m.Update(StartedMsg{Text: "Tea or coffee?"})
+	m.Update(RoundMsg{timedRound(1)})
+	view := m.Render()
+	lines := strings.Split(view, "\n")
+	for i, l := range lines {
+		if strings.Contains(l, "1  tea or coffee") {
+			if i+1 >= len(lines) || !strings.Contains(lines[i+1], "speak: first audio 140 ms") {
+				t.Fatalf("no latency line under the round:\n%s", view)
+			}
+		}
+	}
+	m.Update(DoneMsg{})
+	contains(t, m.Render(), "apple  median first audio 140 ms", "(listener)  median transcribe 220 ms")
+}
+
+func TestCanceledRunStillSummarized(t *testing.T) {
+	m := New(Options{Mode: "telephone"})
+	m.Update(StartedMsg{Text: "Tea or coffee?"})
+	m.Update(RoundMsg{timedRound(1)})
+	m.Update(RoundMsg{timedRound(2)})
+	m.Update(DoneMsg{Err: nil})
+	contains(t, m.Render(), "2 rounds")
+}
+
+func TestParrotViewShowsLatency(t *testing.T) {
+	m := New(Options{Mode: "parrot"})
+	m.Update(ParrotMsg{core.ParrotEvent{Kind: core.ParrotHeard, Text: "tea or coffee"}})
+	m.Update(ParrotMsg{core.ParrotEvent{Kind: core.ParrotSaid, Text: "tea or coffee",
+		Replied: 420 * time.Millisecond, Audible: 60 * time.Millisecond, EndOfTurnWait: 550 * time.Millisecond}})
+	contains(t, m.Render(), "replied 420 ms after transcript, audible +60 ms (+550 ms end-of-turn wait)")
+
+	m = New(Options{Mode: "parrot"})
+	m.Update(ParrotMsg{core.ParrotEvent{Kind: core.ParrotHeard, Text: "tea or coffee"}})
+	m.Update(ParrotMsg{core.ParrotEvent{Kind: core.ParrotSaid, Text: "tea or coffee",
+		Replied: 420 * time.Millisecond, EndOfTurnWait: 550 * time.Millisecond}})
+	view := m.Render()
+	contains(t, view, "replied 420 ms after transcript (+550 ms end-of-turn wait)")
+	if strings.Contains(view, "audible") {
+		t.Errorf("unheard reply claims audible:\n%s", view)
+	}
+}
+
+// Holds that the screen claims no reply time for a reply cut off before any
+// audio, and no end-of-turn wait when the listener decides it.
+func TestParrotViewOmitsUnmeasuredLatency(t *testing.T) {
+	m := New(Options{Mode: "parrot", Headphones: true})
+	m.Update(ParrotMsg{core.ParrotEvent{Kind: core.ParrotHeard, Text: "tea or coffee"}})
+	m.Update(ParrotMsg{core.ParrotEvent{Kind: core.ParrotInterrupted, EndOfTurnWait: 550 * time.Millisecond}})
+	if v := m.Render(); strings.Contains(v, "replied 0 ms") {
+		t.Errorf("claims a reply time for a reply with no audio:\n%s", v)
+	}
+	m.Update(ParrotMsg{core.ParrotEvent{Kind: core.ParrotHeard, Text: "again"}})
+	m.Update(ParrotMsg{core.ParrotEvent{Kind: core.ParrotSaid, Text: "again", Replied: 300 * time.Millisecond}})
+	v := m.Render()
+	contains(t, v, "replied 300 ms after transcript (the listener decides when you have finished)")
+	if strings.Contains(v, "+0 ms end-of-turn") {
+		t.Errorf("claims a 0 ms end-of-turn wait:\n%s", v)
 	}
 }

@@ -15,6 +15,12 @@ task build-doublespeak-apple && bin/doublespeak    # macOS: Apple speech as well
 - **Parrot:** press `tab`. Talk, pause, and it repeats what it heard in another voice. By default it is **half-duplex**: it stops listening while it speaks, so its own voice from your speakers cannot interrupt it. With headphones, run with `--headphones` and talk over it to cut it off; the screen shows how much it had said.
 - `esc` or `ctrl+c` quits; `q` quits in Parrot.
 
+## Latency
+
+- **Telephone, each round:** `speak: first audio 140 ms · done 310 ms · 1.9 s of audio (rtf 0.16) · transcribe 220 ms`. *First audio* is how long synthesis took to produce its first audio, *done* how long it took in all, and *rtf* that time divided by the audio's length (below 1 is faster than real time). *Transcribe* is how long the listener took to produce its final transcript. Telephone hands the listener the recorded audio as fast as it will take it, so these are processing speeds, not how responsive a live conversation would feel.
+- **Telephone, each run:** one line per speaker engine with its medians (`sherpa  median first audio 846 ms · done 846 ms · rtf 0.39 · 6 rounds`), and one for the listener, under the rounds (and before the headless summary). A round that produced no audio shows its first audio as `–` and is left out of that median.
+- **Parrot, each reply:** `replied 420 ms after transcript, audible +60 ms (+550 ms end-of-turn wait)`. *Replied* runs from the reply starting (when your transcript arrived, or when the previous reply ended if yours was queued) to its first synthesized audio; *audible* from that audio reaching the output to the output starting to play it. The *end-of-turn wait* is the silence Parrot waits for before deciding you have finished: a setting, not a measurement. A listener that detects the end of turn itself, such as Deepgram Flux, decides instead, and the line says so rather than showing a wait. A part that was not measured, such as the reply time of a reply cut off before any audio, is left out rather than shown as 0. Nothing measures the instant you stopped talking, so doublespeak does not claim a figure for it.
+
 ## Headless Telephone
 
 ```sh

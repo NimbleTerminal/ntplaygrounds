@@ -68,3 +68,21 @@ func TestRunHeadlessNoEngine(t *testing.T) {
 		t.Errorf("output does not say why:\n%s", out.String())
 	}
 }
+
+func TestRunHeadlessShowsLatency(t *testing.T) {
+	var out bytes.Buffer
+	cfg := fakeConfig(t, 1, "Hello nimble terminal.", "A second sentence.")
+	if code := runHeadless(context.Background(), cfg, &out); code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out.String())
+	}
+	s := out.String()
+	if n := strings.Count(s, "speak: first audio"); n != 4 {
+		t.Errorf("%d per-round latency lines, want 4 (2 sentences × 2 rounds):\n%s", n, s)
+	}
+	fakeLine := strings.Index(s, "\nfake  median first audio")
+	listener := strings.Index(s, "(listener)  median transcribe")
+	worst := strings.Index(s, "worst WER")
+	if fakeLine < 0 || listener < 0 || !(fakeLine < worst && listener < worst) {
+		t.Errorf("summary missing or after the worst WER line:\n%s", s)
+	}
+}

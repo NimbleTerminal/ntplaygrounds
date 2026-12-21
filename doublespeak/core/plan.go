@@ -26,10 +26,12 @@ func PlanRounds(speakers []EngineSpeaker, voices []ntspeech.VoiceID, listenerID 
 		sp := speakers[i%len(speakers)]
 		v := voices[i%len(voices)]
 		rounds[i] = Round{
-			Label:    sp.ID + "·" + string(v) + " → " + listenerID,
-			Speaker:  sp.Speaker,
-			Voice:    v,
-			Listener: listener,
+			Label:      sp.ID + "·" + string(v) + " → " + listenerID,
+			Engine:     sp.ID,
+			ListenerID: listenerID,
+			Speaker:    sp.Speaker,
+			Voice:      v,
+			Listener:   listener,
 		}
 	}
 	return rounds

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
@@ -43,6 +44,36 @@ type parrotLine struct {
 	heard, said string
 	interrupted bool
 	played      string
+	latency     string
+}
+
+// parrotLatency is a reply's latency, as shown after it.
+// A part that was not measured (no audio, never heard) is left out rather
+// than shown as 0.
+func parrotLatency(ev core.ParrotEvent) string {
+	var parts []string
+	if ev.Replied > 0 {
+		parts = append(parts, fmt.Sprintf("replied %d ms after transcript", ev.Replied.Round(time.Millisecond).Milliseconds()))
+	}
+	if ev.Audible > 0 {
+		parts = append(parts, fmt.Sprintf("audible +%d ms", ev.Audible.Round(time.Millisecond).Milliseconds()))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	s := strings.Join(parts, ", ")
+	if ev.EndOfTurnWait > 0 {
+		return s + fmt.Sprintf(" (+%d ms end-of-turn wait)", ev.EndOfTurnWait.Round(time.Millisecond).Milliseconds())
+	}
+	return s + " (the listener decides when you have finished)"
+}
+
+// withLatency appends a reply's latency to its line, when there is any.
+func withLatency(line, latency string) string {
+	if latency == "" {
+		return line
+	}
+	return line + " · " + latency
 }
 
 // Model is the doublespeak screen.
@@ -270,12 +301,14 @@ func (m *Model) parrotEvent(ev core.ParrotEvent) {
 	case core.ParrotSaid:
 		if n := len(m.parrot); n > 0 {
 			m.parrot[n-1].said = ev.Text
+			m.parrot[n-1].latency = parrotLatency(ev)
 		}
 	case core.ParrotInterrupted:
 		if n := len(m.parrot); n > 0 {
 			m.parrot[n-1].said = ev.Text
 			m.parrot[n-1].interrupted = true
 			m.parrot[n-1].played = fmt.Sprintf("%.1f s", ev.Played.Seconds())
+			m.parrot[n-1].latency = parrotLatency(ev)
 		}
 	case core.ParrotError:
 		m.parrotErr = ev.Err
@@ -362,6 +395,13 @@ func (m *Model) renderTelephone(b *strings.Builder, header string) {
 			heard = "(nothing heard)"
 		}
 		fmt.Fprintf(b, " %d  %-48s WER %3s   %s\n", r.Round, heard, fmt.Sprintf("%.0f%%", r.WER*100), r.Label)
+		fmt.Fprintf(b, "      %s\n", core.FormatRoundLatency(r))
+	}
+	if !m.running && len(m.rounds) > 0 {
+		b.WriteString("\n")
+		for _, line := range core.FormatRunLatency(core.SummarizeLatency(m.rounds)) {
+			fmt.Fprintf(b, " %s\n", line)
+		}
 	}
 	if m.runErr != nil {
 		fmt.Fprintf(b, "\nerror: %v\n", m.runErr)
@@ -383,9 +423,9 @@ func (m *Model) renderParrot(b *strings.Builder, header string) {
 		fmt.Fprintf(b, "you    %s\n", l.heard)
 		switch {
 		case l.interrupted:
-			fmt.Fprintf(b, "said   %s—   ✂ interrupted after %s\n", l.said, l.played)
+			fmt.Fprintln(b, withLatency(fmt.Sprintf("said   %s—   ✂ interrupted after %s", l.said, l.played), l.latency))
 		case l.said != "":
-			fmt.Fprintf(b, "said   %s\n", l.said)
+			fmt.Fprintln(b, withLatency("said   "+l.said, l.latency))
 		}
 	}
 	if m.parrotErr != nil {

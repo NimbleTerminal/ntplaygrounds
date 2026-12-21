@@ -55,7 +55,16 @@ type ParrotEvent struct {
 	Text   string
 	Played time.Duration // ParrotInterrupted: how much of the reply was heard
 	Err    error
+
+	// ParrotSaid and ParrotInterrupted report the reply's latency.
+	Replied       time.Duration // from the reply starting to its first synthesized audio
+	Audible       time.Duration // from that audio reaching the output to it playing; 0 if never heard
+	EndOfTurnWait time.Duration // the silence awaited before deciding you had finished (a setting); 0 when the listener decides
 }
+
+// EndOfTurnWait is the silence Parrot waits for before deciding you have
+// finished speaking: ntspeech's default, set explicitly so it can be shown.
+const EndOfTurnWait = 550 * time.Millisecond
 
 // echoHold is how long half-duplex Parrot keeps ignoring the microphone after
 // its reply has played, for output latency and the room's echo to die away.
@@ -88,6 +97,11 @@ type Parrot struct {
 	synthQueued time.Duration // all of cur's audio, once synthDone
 	pending     []string      // utterances heard while a reply was in progress
 	lastErr     string
+
+	eotWait time.Duration // EndOfTurnWait, or 0 when the listener detects end of turn itself
+
+	// cur's latency stamps
+	replyStart, firstAudio, handed, audibleAt time.Time
 }
 
 // NewParrot starts a Parrot; feed it microphone audio with PushAudio.
@@ -104,7 +118,14 @@ func NewParrot(cfg ParrotConfig) *Parrot {
 			Speaker:  cfg.Speaker,
 			VAD:      cfg.VAD,
 			Voice:    cfg.Voice,
+
+			EndOfTurnSilence: EndOfTurnWait,
 		}),
+	}
+	if cfg.Listener == nil || !cfg.Listener.Capabilities().EndOfTurn {
+		// A listener with its own end-of-turn detection (Deepgram Flux, for
+		// one) decides instead; EndOfTurnSilence then only bounds it.
+		p.eotWait = EndOfTurnWait
 	}
 	p.wg.Add(3)
 	go p.loop()
@@ -190,6 +211,7 @@ func (p *Parrot) loop() {
 			first := current && !p.speaking
 			if first {
 				p.speaking = true
+				p.firstAudio = time.Now()
 			}
 			p.mu.Unlock()
 			if !current {
@@ -235,6 +257,8 @@ func (p *Parrot) startReply(text string) {
 	p.turns++
 	id := fmt.Sprintf("parrot-%d", p.turns)
 	p.cur, p.curText, p.speaking, p.synthDone, p.synthQueued = id, text, false, false, 0
+	// A queued utterance's reply starts now, not when it was heard.
+	p.replyStart, p.firstAudio, p.handed, p.audibleAt = time.Now(), time.Time{}, time.Time{}, time.Time{}
 	p.mu.Unlock()
 	p.wg.Add(1)
 	go p.reply(id, text)
@@ -273,6 +297,15 @@ func (p *Parrot) finishReply(id string, ev ParrotEvent) {
 		return
 	}
 	text := p.curText
+	if ev.Kind == ParrotSaid || ev.Kind == ParrotInterrupted {
+		ev.EndOfTurnWait = p.eotWait
+		if !p.firstAudio.IsZero() {
+			ev.Replied = p.firstAudio.Sub(p.replyStart)
+		}
+		if !p.handed.IsZero() && p.audibleAt.After(p.handed) {
+			ev.Audible = p.audibleAt.Sub(p.handed)
+		}
+	}
 	p.cur, p.speaking = "", false
 	var next string
 	hasNext := len(p.pending) > 0
@@ -328,6 +361,9 @@ func (p *Parrot) write() {
 		}
 		p.mu.Lock()
 		current := c.turnID == p.cur
+		if current && p.handed.IsZero() {
+			p.handed = time.Now()
+		}
 		p.mu.Unlock()
 		if !current {
 			continue
@@ -358,6 +394,15 @@ func (p *Parrot) track() {
 			continue
 		}
 		pos, queued := p.cfg.Out.Position(), p.cfg.Out.Queued()
+		if pos > 0 {
+			p.mu.Lock()
+			if p.audibleAt.IsZero() && !p.handed.IsZero() {
+				// pos is how much has played, in real time, so playback
+				// began pos ago, not at this tick.
+				p.audibleAt = time.Now().Add(-pos)
+			}
+			p.mu.Unlock()
+		}
 		p.tm.UpdatePlaybackPosition(pos)
 		if done && queued >= total-20*time.Millisecond && pos >= queued-20*time.Millisecond {
 			p.tm.CompletePlayback()

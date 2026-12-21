@@ -391,3 +391,85 @@ func TestParrotReportsListenerFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestParrotReportsLatency(t *testing.T) {
+	out := &clockOut{}
+	p := NewParrot(ParrotConfig{
+		Listener: fake.NewListener(fake.ListenerOptions{Turns: []fake.ScriptedTurn{{Final: heardText}}}),
+		Speaker:  fake.NewSpeaker(fake.SpeakerOptions{ChunkDelay: 30 * time.Millisecond}),
+		VAD:      conversation.NewEnergyVAD(conversation.EnergyVADOptions{}),
+		Out:      out,
+	})
+	t.Cleanup(func() { _ = p.Close() })
+	var seen []ParrotEvent
+	feed(t, p, true, 600*time.Millisecond)
+	feed(t, p, false, 1200*time.Millisecond)
+	ev := waitFor(t, p, ParrotSaid, &seen)
+	if ev.Replied < 25*time.Millisecond {
+		t.Errorf("Replied = %v, want ≥ 25ms (30 ms synthesis delay)", ev.Replied)
+	}
+	if ev.Audible <= 0 || ev.Audible >= 200*time.Millisecond {
+		t.Errorf("Audible = %v, want between 0 and 200ms", ev.Audible)
+	}
+	if ev.EndOfTurnWait != 550*time.Millisecond {
+		t.Errorf("EndOfTurnWait = %v, want 550ms", ev.EndOfTurnWait)
+	}
+}
+
+// silentOut never plays: its position stays 0, as when a barge-in lands
+// before any of the reply was heard.
+type silentOut struct{ clockOut }
+
+func (o *silentOut) Position() time.Duration { return 0 }
+
+func TestParrotInterruptedBeforeHeardHasNoAudible(t *testing.T) {
+	out := &silentOut{}
+	p := NewParrot(ParrotConfig{
+		Listener:   fake.NewListener(fake.ListenerOptions{Turns: []fake.ScriptedTurn{{Final: heardText}}}),
+		Speaker:    fake.NewSpeaker(fake.SpeakerOptions{}),
+		VAD:        conversation.NewEnergyVAD(conversation.EnergyVADOptions{}),
+		Headphones: true,
+		Out:        out,
+	})
+	t.Cleanup(func() { _ = p.Close() })
+	var seen []ParrotEvent
+	feed(t, p, true, 600*time.Millisecond)
+	feed(t, p, false, 1200*time.Millisecond)
+	waitFor(t, p, ParrotSpeaking, &seen)
+	feed(t, p, true, 600*time.Millisecond)
+	if ev := waitFor(t, p, ParrotInterrupted, &seen); ev.Audible != 0 {
+		t.Fatalf("Audible = %v for a reply nobody heard", ev.Audible)
+	}
+}
+
+// Holds that Parrot claims no end-of-turn wait when the listener decides
+// the end of turn itself.
+func TestParrotListenerDecidesEndOfTurn(t *testing.T) {
+	p := NewParrot(ParrotConfig{
+		Listener: fake.NewListener(fake.ListenerOptions{EndOfTurn: true,
+			Turns: []fake.ScriptedTurn{{Final: heardText, EmitEndOfTurn: true}}}),
+		Speaker: fake.NewSpeaker(fake.SpeakerOptions{}),
+		VAD:     conversation.NewEnergyVAD(conversation.EnergyVADOptions{}),
+		Out:     &clockOut{},
+	})
+	t.Cleanup(func() { _ = p.Close() })
+	var seen []ParrotEvent
+	feed(t, p, true, 600*time.Millisecond)
+	feed(t, p, false, 1800*time.Millisecond)
+	if ev := waitFor(t, p, ParrotSaid, &seen); ev.EndOfTurnWait != 0 {
+		t.Fatalf("EndOfTurnWait = %v, but the listener decides end of turn", ev.EndOfTurnWait)
+	}
+}
+
+// Holds that audible measures from hand-off to playback starting, not to
+// the next 20 ms progress tick.
+func TestParrotAudibleIsNotQuantized(t *testing.T) {
+	p, _ := newTestParrot(t, false)
+	var seen []ParrotEvent
+	feed(t, p, true, 600*time.Millisecond)
+	feed(t, p, false, 1200*time.Millisecond)
+	// clockOut starts playing the moment audio is enqueued.
+	if ev := waitFor(t, p, ParrotSaid, &seen); ev.Audible <= 0 || ev.Audible > 5*time.Millisecond {
+		t.Fatalf("Audible = %v, want under 5ms for an output that plays at once", ev.Audible)
+	}
+}

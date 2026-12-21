@@ -82,14 +82,17 @@ func runHeadless(ctx context.Context, cfg Config, out io.Writer) int {
 
 	rounds := core.PlanRounds(set.Speakers, voices(cfg), set.ListenerID, set.Listener, cfg.Rounds)
 	worst, code := 0.0, 0
+	var all []core.RoundResult
 	for _, s := range sentences {
 		fmt.Fprintf(out, "\n%s\n", s)
 		res, err := core.Telephone{
 			Rounds: rounds,
 			OnRound: func(r core.RoundResult) {
 				fmt.Fprintf(out, "  %d  %-28s WER %3.0f%%  %s\n", r.Round, r.Label, r.WER*100, r.Heard)
+				fmt.Fprintf(out, "       %s\n", core.FormatRoundLatency(r))
 			},
 		}.Run(ctx, s)
+		all = append(all, res...)
 		if err != nil {
 			fmt.Fprintf(out, "  failed: %v\n", err)
 			code = 1
@@ -104,6 +107,12 @@ func runHeadless(ctx context.Context, cfg Config, out io.Writer) int {
 			if final > cfg.MaxWER {
 				code = 1
 			}
+		}
+	}
+	if len(all) > 0 {
+		fmt.Fprintln(out)
+		for _, line := range core.FormatRunLatency(core.SummarizeLatency(all)) {
+			fmt.Fprintln(out, line)
 		}
 	}
 	fmt.Fprintf(out, "\n%d sentences · worst WER %.0f%% · limit %.0f%%\n", len(sentences), worst*100, cfg.MaxWER*100)

@@ -7,6 +7,7 @@ package core
 import (
 	"context"
 	"strings"
+	"time"
 
 	"nimbleterminal.dev/ntspeech"
 	"nimbleterminal.dev/ntspeech/bench"
@@ -14,10 +15,12 @@ import (
 
 // Round is one speak-then-transcribe step of Telephone.
 type Round struct {
-	Label    string // shown to the user, e.g. "sherpa·narrator → apple"
-	Speaker  ntspeech.Speaker
-	Voice    ntspeech.VoiceID
-	Listener ntspeech.Listener
+	Label      string // shown to the user, e.g. "sherpa·narrator → apple"
+	Engine     string // the speaker's provider ID
+	ListenerID string
+	Speaker    ntspeech.Speaker
+	Voice      ntspeech.VoiceID
+	Listener   ntspeech.Listener
 }
 
 // RoundResult is what one round said, what came back, and how far the
@@ -28,7 +31,14 @@ type RoundResult struct {
 	Said  string // the text the speaker was given
 	Heard string // the listener's transcript of that speech
 	WER   float64
-	Audio ntspeech.SynthesisResult
+	Audio ntspeech.SynthesisResult // with its synthesis timings
+
+	Engine     string
+	ListenerID string
+	// Transcribe is how long the listener took to produce its final
+	// transcript. Telephone feeds it the audio as fast as it will take it,
+	// so this is processing speed, not live responsiveness.
+	Transcribe time.Duration
 }
 
 // Telephone passes a sentence through its Rounds in order, each round
@@ -69,7 +79,8 @@ func (t Telephone) Run(ctx context.Context, original string) ([]RoundResult, err
 		if heard != "" {
 			wer = bench.ComputeWER(original, heard).WER
 		}
-		res := RoundResult{Round: i + 1, Label: r.Label, Said: said, Heard: heard, WER: wer, Audio: audio}
+		res := RoundResult{Round: i + 1, Label: r.Label, Said: said, Heard: heard, WER: wer, Audio: audio,
+			Engine: r.Engine, ListenerID: r.ListenerID, Transcribe: tr.FinalAfter}
 		results = append(results, res)
 		if t.OnRound != nil {
 			t.OnRound(res)
