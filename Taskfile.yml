@@ -125,6 +125,81 @@ tasks:
     cmds:
       - rm -rf web/demos web/booba web/ntwebterm web/ghostty-web web/wasm_exec.js web/app.wasm web/LICENSE
 
+  # doublespeak builds against local ntspeech checkouts through the git-ignored
+  # go.work until ntspeech v0.1.0 is released, so it stays out of ci, cross,
+  # build, and the WASM site, and its tasks turn the workspace and cgo on.
+  check-doublespeak:
+    desc: 'Format-check, vet (with and without cgo), and race-test doublespeak'
+    env:
+      GOWORK: '{{.ROOT_DIR}}/go.work'
+      CGO_ENABLED: '1'
+    cmds:
+      - |
+        files="$(gofmt -l doublespeak)"
+        if [ -n "$files" ]; then printf '%s\n' "$files"; exit 1; fi
+      - go -C doublespeak vet ./...
+      - CGO_ENABLED=0 go -C doublespeak vet ./...
+      - go -C doublespeak test -race ./...
+
+  build-doublespeak:
+    desc: 'Build bin/doublespeak (sherpa and cloud engines)'
+    env:
+      GOWORK: '{{.ROOT_DIR}}/go.work'
+      CGO_ENABLED: '1'
+    cmds:
+      - mkdir -p bin
+      - go -C doublespeak build -o ../bin/doublespeak .
+
+  run-doublespeak:
+    desc: 'Run doublespeak (pass flags after --)'
+    interactive: true
+    env:
+      GOWORK: '{{.ROOT_DIR}}/go.work'
+      CGO_ENABLED: '1'
+    cmds:
+      - go -C doublespeak run . {{.CLI_ARGS}}
+
+  test-doublespeak-telephone:
+    desc: 'Run Telephone headless with real engines (NTSPEECH_MODELS_DIR for sherpa; pass flags after --)'
+    env:
+      GOWORK: '{{.ROOT_DIR}}/go.work'
+      CGO_ENABLED: '1'
+    cmds:
+      - go -C doublespeak run . --telephone {{.CLI_ARGS}}
+
+  doublespeak-apple-lib:
+    desc: 'Build ntspeech''s Apple bridge (libNTSpeechApple.a) into doublespeak/dist/apple'
+    platforms: [darwin]
+    env:
+      GOWORK: '{{.ROOT_DIR}}/go.work'
+    cmds:
+      - |
+        dir="$(go -C doublespeak list -m -f '{{"{{.Dir}}"}}' nimbleterminal.dev/ntspeech)"
+        sh "$dir/scripts/build-apple.sh" "{{.ROOT_DIR}}/doublespeak/dist/apple"
+
+  build-doublespeak-apple:
+    desc: 'Build bin/doublespeak with Apple speech as well as sherpa and cloud engines (macOS)'
+    platforms: [darwin]
+    deps: [doublespeak-apple-lib]
+    env:
+      GOWORK: '{{.ROOT_DIR}}/go.work'
+      CGO_ENABLED: '1'
+      CGO_LDFLAGS: '-L{{.ROOT_DIR}}/doublespeak/dist/apple'
+    cmds:
+      - mkdir -p bin
+      - go -C doublespeak build -tags ntspeech_apple -o ../bin/doublespeak .
+
+  check-doublespeak-apple:
+    desc: 'Race-test doublespeak with the Apple bridge linked (macOS)'
+    platforms: [darwin]
+    deps: [doublespeak-apple-lib]
+    env:
+      GOWORK: '{{.ROOT_DIR}}/go.work'
+      CGO_ENABLED: '1'
+      CGO_LDFLAGS: '-L{{.ROOT_DIR}}/doublespeak/dist/apple'
+    cmds:
+      - go -C doublespeak test -race -tags ntspeech_apple ./...
+
   ci:
     desc: 'Full portable CI gate'
     cmds:

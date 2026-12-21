@@ -1,0 +1,7 @@
+# doublespeak's built-in Telephone script: one sentence per line.
+The quick brown fox jumps over the lazy dog.
+Please call me back after lunch.
+I have forty two apples in the basket.
+The weather today is cold and windy.
+Would you like tea or coffee?
+She sells seashells by the seashore.

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Try doublespeak, a new terminal playground for speech. In Telephone, type or say a sentence and watch it drift as it is spoken and transcribed again and again, with a word error rate for each round. In Parrot, talk and it repeats what it heard in another voice; with headphones and `--headphones`, talk over it to cut it off. It runs on macOS and Linux with on-device engines (Apple, sherpa-onnx) or cloud ones, and `doublespeak --telephone` runs headless as an end-to-end check.
+
 ## v0.0.1 — 2026-12-15
 
 ### Added

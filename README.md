@@ -16,6 +16,7 @@ See the [changelog](CHANGELOG.md) for release notes.
 | Playground | Description | Libraries |
 | :--- | :--- | :--- |
 | [`citysim`](./citysim) ([Live WASM](https://nimbleterminal.github.io/ntplaygrounds/?demo=citysim)) | 3D neighborhood simulation (Flatiron, NYC) with stationary street vendors, Utility AI pedestrians (sidewalk/crosswalk vs. jaywalk routing), cars, lane-splitting motorcycles, and 1st/3rd-person Actor POV cameras. | `ntactor`, `nt3d`, `ntmaps` (OSM data), `ntpicture`, `booba` |
+| [`doublespeak`](./doublespeak) (native only) | Speech round trips with no language model: Telephone passes a sentence through repeated speaking and transcribing and shows how it drifts; Parrot says back what it heard you say. | `ntspeech`, `ntaudio`, `booba` |
 
 ## Quickstart
 
