@@ -47,16 +47,16 @@ func voices(cfg Config) []ntspeech.VoiceID {
 }
 
 // runHeadless plays Telephone over the script without a UI and returns the
-// exit code: 0 ok, 1 a final WER above cfg.MaxWER (or a run failed), 2 no
-// engine.
+// exit code: 0 ok, exitFailed for a final WER above cfg.MaxWER or a run that
+// failed, exitNoEngine when no engine is available.
 func runHeadless(ctx context.Context, cfg Config, out io.Writer) int {
 	set, err := engines.Resolve(ctx, engineOptions(cfg))
 	if err != nil {
 		fmt.Fprintln(out, err)
 		if errors.Is(err, engines.ErrNoEngine) {
-			return 2
+			return exitNoEngine
 		}
-		return 1
+		return exitFailed
 	}
 	defer set.Close()
 	for _, line := range set.Report {
@@ -68,16 +68,21 @@ func runHeadless(ctx context.Context, cfg Config, out io.Writer) int {
 		f, err := os.Open(cfg.Script)
 		if err != nil {
 			fmt.Fprintln(out, err)
-			return 1
+			return exitFailed
 		}
 		sentences, err = readScript(f)
 		f.Close()
 		if err != nil {
 			fmt.Fprintln(out, err)
-			return 1
+			return exitFailed
 		}
 	} else {
 		sentences, _ = readScript(strings.NewReader(builtinScript))
+	}
+
+	if len(sentences) == 0 {
+		fmt.Fprintf(out, "%s has no sentences to run\n", cfg.Script)
+		return exitFailed
 	}
 
 	rounds := core.PlanRounds(set.Speakers, voices(cfg), set.ListenerID, set.Listener, cfg.Rounds)
@@ -95,7 +100,7 @@ func runHeadless(ctx context.Context, cfg Config, out io.Writer) int {
 		all = append(all, res...)
 		if err != nil {
 			fmt.Fprintf(out, "  failed: %v\n", err)
-			code = 1
+			code = exitFailed
 			if ctx.Err() != nil {
 				break
 			}
@@ -105,7 +110,7 @@ func runHeadless(ctx context.Context, cfg Config, out io.Writer) int {
 			final := res[len(res)-1].WER
 			worst = max(worst, final)
 			if final > cfg.MaxWER {
-				code = 1
+				code = exitFailed
 			}
 		}
 	}

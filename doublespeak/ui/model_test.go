@@ -5,11 +5,13 @@ package ui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"nimbleterminal.dev/ntplaygrounds/doublespeak/core"
 	"nimbleterminal.dev/ntspeech"
 )
@@ -69,15 +71,17 @@ func TestTelephoneSpokenInput(t *testing.T) {
 			started <- text
 			return nil
 		},
-		Record: func(ctx context.Context) (string, error) {
-			<-ctx.Done()
+		Record: func(_ context.Context, stop <-chan struct{}) (string, error) {
+			<-stop
 			return "hello there", nil
 		},
 	})
 	m.Update(ctrlR())
 	contains(t, m.Render(), "● recording")
 	m.Update(ctrlR())
-	m.Update(RecordedMsg{Text: "hello there"})
+	contains(t, m.Render(), "… transcribing")
+	m.Update(ctrlR()) // pressing again while it transcribes changes nothing
+	m.Update(RecordedMsg{ID: 1, Text: "hello there"})
 	select {
 	case got := <-started:
 		if got != "hello there" {
@@ -99,11 +103,11 @@ func TestRecordingDroppedAfterSwitchingMode(t *testing.T) {
 			started <- text
 			return nil
 		},
-		Record: func(ctx context.Context) (string, error) { <-ctx.Done(); return "hello there", nil },
+		Record: func(_ context.Context, stop <-chan struct{}) (string, error) { <-stop; return "hello there", nil },
 	})
 	m.Update(ctrlR())
 	m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
-	m.Update(RecordedMsg{Text: "hello there"})
+	m.Update(RecordedMsg{ID: 1, Text: "hello there"})
 	select {
 	case got := <-started:
 		t.Fatalf("Telephone started with %q in %s mode", got, m.mode)
@@ -122,12 +126,12 @@ func TestEnterWhileRecordingStartsOneRun(t *testing.T) {
 			<-ctx.Done()
 			return nil
 		},
-		Record: func(ctx context.Context) (string, error) { <-ctx.Done(); return "spoken sentence", nil },
+		Record: func(_ context.Context, stop <-chan struct{}) (string, error) { <-stop; return "spoken sentence", nil },
 	})
 	m.input.SetValue("old sentence")
 	m.Update(ctrlR())
 	m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
-	m.Update(RecordedMsg{Text: "spoken sentence"})
+	m.Update(RecordedMsg{ID: 1, Text: "spoken sentence"})
 	var runs []string
 	timeout := time.After(300 * time.Millisecond)
 loop:
@@ -210,4 +214,126 @@ func TestParrotViewOmitsUnmeasuredLatency(t *testing.T) {
 	if strings.Contains(v, "+0 ms end-of-turn") {
 		t.Errorf("claims a 0 ms end-of-turn wait:\n%s", v)
 	}
+}
+
+// Holds that leaving Telephone abandons a recording, and that its late result
+// does not disturb the next one, which can still be stopped.
+func TestAbandonedRecordingDoesNotDisturbTheNext(t *testing.T) {
+	type rec struct {
+		ctx  context.Context
+		stop <-chan struct{}
+	}
+	recs := make(chan rec, 4)
+	tab := tea.KeyPressMsg{Code: tea.KeyTab}
+	m := New(Options{Mode: "telephone", Record: func(ctx context.Context, stop <-chan struct{}) (string, error) {
+		recs <- rec{ctx, stop}
+		<-ctx.Done()
+		return "", ctx.Err()
+	}})
+	m.Update(ctrlR())
+	first := <-recs
+	m.Update(tab)
+	if first.ctx.Err() == nil {
+		t.Fatal("leaving Telephone did not abandon the recording")
+	}
+	select {
+	case <-first.stop:
+		t.Fatal("leaving Telephone asked for a transcript")
+	default:
+	}
+	m.Update(tab)
+	m.Update(ctrlR())
+	second := <-recs
+	m.Update(RecordedMsg{ID: 1, Text: "late"})
+	contains(t, m.Render(), "● recording")
+	m.Update(ctrlR())
+	select {
+	case <-second.stop:
+	default:
+		t.Fatal("ctrl+r did not stop the second recording")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if second.ctx.Err() == nil {
+		t.Fatal("quitting left the second recording running")
+	}
+	if len(recs) != 0 {
+		t.Fatal("a third recording started")
+	}
+}
+
+// Holds that a reply is shown under the utterance it answers, also when the
+// next one was heard before it finished.
+func TestParrotViewMatchesRepliesToTurns(t *testing.T) {
+	m := New(Options{Mode: "parrot", Headphones: true})
+	for _, ev := range []core.ParrotEvent{
+		{Kind: core.ParrotHeard, Turn: 1, Text: "first thing"},
+		{Kind: core.ParrotHeard, Turn: 2, Text: "second thing"},
+		{Kind: core.ParrotInterrupted, Turn: 1, Text: "first", Played: 400 * time.Millisecond},
+		{Kind: core.ParrotSaid, Turn: 2, Text: "second thing"},
+	} {
+		m.Update(ParrotMsg{ev})
+	}
+	contains(t, m.Render(), "you    first thing\nsaid   first—   ✂ interrupted after 0.4 s\nyou    second thing\nsaid   second thing\n")
+}
+
+func TestParrotViewClearsErrorOnceItSpeaks(t *testing.T) {
+	m := New(Options{Mode: "parrot"})
+	m.Update(ParrotMsg{core.ParrotEvent{Kind: core.ParrotError, Err: errors.New("503")}})
+	contains(t, m.Render(), "error: 503")
+	m.Update(ParrotMsg{core.ParrotEvent{Kind: core.ParrotSpeaking}})
+	if v := m.Render(); strings.Contains(v, "error") {
+		t.Errorf("still shows the error:\n%s", v)
+	}
+}
+
+func TestHeaderNamesParrotsOwnEngine(t *testing.T) {
+	o := Options{Mode: "parrot", Engines: "sherpa/elevenlabs → sherpa", ParrotEngines: "sherpa → sherpa"}
+	if v := New(o).Render(); strings.Contains(v, "elevenlabs") {
+		t.Errorf("Parrot claims an engine it does not use:\n%s", v)
+	}
+	o.Mode = "telephone"
+	contains(t, New(o).Render(), "sherpa/elevenlabs")
+}
+
+// Holds that both modes fit the terminal at any size, with the newest content
+// and the keys visible at an ordinary one.
+func TestViewFitsTerminal(t *testing.T) {
+	const long = "a sentence that is a good deal longer than most of the ones people will ever say to it"
+	screens := map[string]*Model{
+		"telephone": New(Options{Mode: "telephone", Engines: "apple/sherpa/elevenlabs/cartesia/deepgram → sherpa"}),
+		"parrot":    New(Options{Mode: "parrot", Engines: "apple → sherpa"}),
+		"no engine": New(Options{Mode: "telephone", Err: errors.New(long + " " + long)}),
+	}
+	tel, par := screens["telephone"], screens["parrot"]
+	tel.input.SetValue(long + long)
+	tel.Update(StartedMsg{Text: long})
+	for i := 1; i <= 14; i++ {
+		r := timedRound(i)
+		r.Heard, r.Label = fmt.Sprintf("%s %d", long, i), "elevenlabs·cybers.aria → sherpa"
+		tel.Update(RoundMsg{r})
+		par.Update(ParrotMsg{core.ParrotEvent{Kind: core.ParrotHeard, Turn: i, Text: fmt.Sprintf("%s %d", long, i)}})
+		par.Update(ParrotMsg{core.ParrotEvent{Kind: core.ParrotSaid, Turn: i, Text: long,
+			Replied: 420 * time.Millisecond, Audible: 60 * time.Millisecond, EndOfTurnWait: 550 * time.Millisecond}})
+	}
+	tel.Update(DoneMsg{Err: errors.New(long)})
+	for name, m := range screens {
+		for _, size := range [][2]int{{200, 50}, {80, 24}, {40, 12}, {20, 5}, {8, 2}, {1, 1}} {
+			m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+			view := m.Render()
+			lines := strings.Split(view, "\n")
+			if len(lines) > size[1] {
+				t.Errorf("%s at %v is %d lines tall", name, size, len(lines))
+			}
+			for _, l := range lines {
+				if w := ansi.StringWidth(l); w > size[0] && size[0] >= 8 {
+					t.Errorf("%s at %v has a line %d wide: %q", name, size, w, l)
+				}
+			}
+		}
+		m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	}
+	flat := func(m *Model) string { return strings.Join(strings.Fields(m.Render()), " ") }
+	contains(t, flat(tel), "say to it 14 WER 0%", "transcribe 220 ms", "earlier rounds", "esc: quit", "apple median")
+	contains(t, flat(par), "say to it 14 said", "end-of-turn wait)", "earlier turns", "q: quit")
+	contains(t, flat(screens["no engine"]), "NTSPEECH_MODELS_DIR", "q: quit")
 }

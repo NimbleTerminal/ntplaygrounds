@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 
 	"github.com/spf13/pflag"
 )
@@ -23,6 +25,33 @@ type Config struct {
 	Local      bool    // never use cloud providers
 	ModelsDir  string  // sherpa-onnx models
 	Mode       string  // "telephone" or "parrot": the TUI's starting mode
+}
+
+// Exit codes. exitNoEngine lets a CI job without models or keys tell "skipped"
+// from "failed", so a mistake on the command line must not share it.
+const (
+	exitFailed   = 1
+	exitNoEngine = 2
+	exitUsage    = 64
+)
+
+var (
+	localEngines   = []string{"apple", "sherpa", "fake"}
+	cloudListeners = []string{"elevenlabs", "deepgram", "mistral"}
+	cloudSpeakers  = []string{"elevenlabs", "cartesia", "deepgram"}
+)
+
+// checkEngine reports an engine name that --flag cannot take.
+func checkEngine(flag, id string, cloud []string, local bool) error {
+	switch {
+	case id == "" || slices.Contains(localEngines, id):
+		return nil
+	case !slices.Contains(cloud, id):
+		return fmt.Errorf("--%s must be one of %s, not %q", flag, strings.Join(slices.Concat(localEngines, cloud), ", "), id)
+	case local:
+		return fmt.Errorf("--%s %s is a cloud engine, which --local rules out", flag, id)
+	}
+	return nil
 }
 
 func parseFlags(args []string) (Config, error) {
@@ -52,8 +81,17 @@ func parseFlags(args []string) (Config, error) {
 	if c.Rounds < 1 {
 		return Config{}, fmt.Errorf("--rounds must be at least 1, not %d", c.Rounds)
 	}
-	if c.MaxWER < 0 || c.MaxWER > 1 {
+	if !(c.MaxWER >= 0 && c.MaxWER <= 1) { // also refuses NaN
 		return Config{}, fmt.Errorf("--max-wer must be between 0 and 1, not %g", c.MaxWER)
+	}
+	if c.Script != "" && !c.Telephone {
+		return Config{}, errors.New("--script needs --telephone")
+	}
+	if err := checkEngine("listener", c.Listener, cloudListeners, c.Local); err != nil {
+		return Config{}, err
+	}
+	if err := checkEngine("speaker", c.Speaker, cloudSpeakers, c.Local); err != nil {
+		return Config{}, err
 	}
 	c.Mode = "telephone"
 	if parrot {

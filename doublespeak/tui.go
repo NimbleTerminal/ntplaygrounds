@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"nimbleterminal.dev/booba"
+	"nimbleterminal.dev/ntaudio/input"
 	"nimbleterminal.dev/ntplaygrounds/doublespeak/audio"
 	"nimbleterminal.dev/ntplaygrounds/doublespeak/core"
 	"nimbleterminal.dev/ntplaygrounds/doublespeak/engines"
@@ -31,9 +32,11 @@ func runTUI(ctx context.Context, cfg Config) error {
 		ids[i] = s.ID
 	}
 	header := strings.Join(ids, "/") + " → " + set.ListenerID
+	parrotHeader := ids[0] + " → " + set.ListenerID
 	player, perr := audio.NewPlayer(audio.PlayerOptions{})
 	if perr != nil {
 		header += " · no audio output: " + perr.Error()
+		parrotHeader += " · no audio output: " + perr.Error()
 	} else {
 		defer player.Close()
 	}
@@ -42,9 +45,10 @@ func runTUI(ctx context.Context, cfg Config) error {
 	// one, which lets go here once its audio has stopped.
 	var owner sync.Mutex
 	opts := ui.Options{
-		Mode:       cfg.Mode,
-		Headphones: cfg.Headphones,
-		Engines:    header,
+		Mode:          cfg.Mode,
+		Headphones:    cfg.Headphones,
+		Engines:       header,
+		ParrotEngines: parrotHeader,
 		StartTelephone: func(ctx context.Context, text string, onRound func(core.RoundResult)) error {
 			owner.Lock()
 			defer owner.Unlock()
@@ -60,8 +64,13 @@ func runTUI(ctx context.Context, cfg Config) error {
 			_, err := t.Run(ctx, text)
 			return err
 		},
-		Record: func(ctx context.Context) (string, error) {
-			return record(ctx, set)
+		Record: func(ctx context.Context, stop <-chan struct{}) (string, error) {
+			mic, err := audio.OpenMic(context.Background())
+			if err != nil {
+				return "", fmt.Errorf("microphone: %w", err)
+			}
+			defer mic.Close()
+			return record(ctx, stop, mic, set.Listener)
 		},
 	}
 	if player != nil {
@@ -77,21 +86,30 @@ func runTUI(ctx context.Context, cfg Config) error {
 	return booba.Run(ui.New(opts))
 }
 
-// record captures the microphone until ctx ends and transcribes it.
-func record(ctx context.Context, set engines.Set) (string, error) {
-	mic, err := audio.OpenMic(context.Background())
-	if err != nil {
-		return "", fmt.Errorf("microphone: %w", err)
-	}
-	defer mic.Close()
+// record captures mic until stop closes and transcribes it. If ctx ends first
+// the recording was abandoned, and none of it reaches the listener, which may
+// be a cloud service.
+func record(ctx context.Context, stop <-chan struct{}, mic input.Stream, l ntspeech.Listener) (string, error) {
+	pumpCtx, stopPump := context.WithCancel(ctx)
+	defer stopPump()
+	go func() {
+		select {
+		case <-stop:
+			stopPump()
+		case <-pumpCtx.Done():
+		}
+	}()
 	var mu sync.Mutex
 	var samples []int16
 	var format ntspeech.PCMFormat
-	err = audio.PumpMic(ctx, mic, 20*time.Millisecond, func(s []int16, f ntspeech.PCMFormat) {
+	err := audio.PumpMic(pumpCtx, mic, 20*time.Millisecond, func(s []int16, f ntspeech.PCMFormat) {
 		mu.Lock()
 		samples, format = append(samples, s...), f
 		mu.Unlock()
 	})
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		return "", err
 	}
@@ -100,9 +118,9 @@ func record(ctx context.Context, set engines.Set) (string, error) {
 	if len(samples) == 0 {
 		return "", nil
 	}
-	tctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	tr, err := ntspeech.TranscribePCM(tctx, set.Listener, samples, format, ntspeech.ListenConfig{})
+	tr, err := ntspeech.TranscribePCM(tctx, l, samples, format, ntspeech.ListenConfig{})
 	return tr.Text, err
 }
 

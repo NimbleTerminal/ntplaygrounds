@@ -12,6 +12,7 @@ import (
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"nimbleterminal.dev/ntplaygrounds/doublespeak/core"
 )
 
@@ -19,13 +20,17 @@ import (
 type Options struct {
 	Mode       string // "telephone" or "parrot"
 	Headphones bool
-	Engines    string // shown in the header, e.g. "sherpa → sherpa"
-	Err        error  // no engine could be resolved; the model only explains and quits
+	Engines    string // shown in the header, e.g. "apple/sherpa → sherpa"
+	// ParrotEngines replaces Engines in Parrot, which uses one speaker.
+	ParrotEngines string
+	Err           error // no engine could be resolved; the model only explains and quits
 
 	StartTelephone func(ctx context.Context, text string, onRound func(core.RoundResult)) error
 	StartParrot    func(ctx context.Context, onEvent func(core.ParrotEvent)) error
-	// Record records the microphone until ctx ends and returns the transcript.
-	Record func(ctx context.Context) (string, error)
+	// Record records the microphone until stop closes and returns the
+	// transcript. When ctx ends the recording was abandoned: Record must
+	// discard it without transcribing it.
+	Record func(ctx context.Context, stop <-chan struct{}) (string, error)
 }
 
 // Messages the model receives from its background work.
@@ -35,12 +40,14 @@ type (
 	DoneMsg     struct{ Err error } // a Telephone run ended
 	ParrotMsg   struct{ core.ParrotEvent }
 	RecordedMsg struct {
+		ID   int // which recording; one that is no longer current is ignored
 		Text string
 		Err  error
 	}
 )
 
 type parrotLine struct {
+	turn        int
 	heard, said string
 	interrupted bool
 	played      string
@@ -83,6 +90,8 @@ type Model struct {
 	input textinput.Model
 	msgs  chan tea.Msg
 
+	width, height int // of the terminal; 0 until it is known
+
 	// Telephone
 	original string
 	rounds   []core.RoundResult
@@ -91,9 +100,11 @@ type Model struct {
 	cancel   context.CancelFunc
 
 	// spoken input
-	recording  bool
-	discardRec bool // the recording was abandoned by leaving Telephone
-	stopRec    context.CancelFunc
+	recording    bool // from starting a recording until its transcript arrives
+	transcribing bool // the recording has been stopped
+	recID        int  // numbers recordings, so an abandoned one's result is ignored
+	stopRec      func()
+	abandonRec   context.CancelFunc
 
 	// Parrot
 	parrot       []parrotLine
@@ -135,6 +146,12 @@ func (m *Model) send(msg tea.Msg) { m.msgs <- msg }
 // Update handles keys and background messages.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+		// The input draws its prompt and a cursor cell besides its width.
+		m.input.SetWidth(max(msg.Width-ansi.StringWidth(m.input.Prompt)-1, 1))
+		m.input.SetCursor(m.input.Position()) // re-clips the text to the new width
+		return m, nil
 	case tea.KeyPressMsg:
 		return m, m.key(msg)
 	case StartedMsg:
@@ -147,11 +164,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.running, m.runErr = false, msg.Err
 		return m, m.next()
 	case RecordedMsg:
-		m.recording = false
-		if m.discardRec || m.mode != "telephone" || m.running {
-			m.discardRec = false
+		if !m.recording || msg.ID != m.recID {
 			return m, m.next()
 		}
+		m.recording, m.transcribing = false, false
 		if msg.Err != nil {
 			m.runErr = msg.Err
 			return m, m.next()
@@ -218,9 +234,6 @@ func (m *Model) key(k tea.KeyPressMsg) tea.Cmd {
 
 func (m *Model) switchMode() tea.Cmd {
 	if m.mode == "telephone" {
-		if m.recording {
-			m.discardRec, m.recording = true, false
-		}
 		m.stopTelephone()
 		m.mode = "parrot"
 		m.input.Blur()
@@ -253,11 +266,9 @@ func (m *Model) startTelephone(text string) tea.Cmd {
 
 func (m *Model) toggleRecording() tea.Cmd {
 	if m.recording {
-		m.mu.Lock()
-		stop := m.stopRec
-		m.mu.Unlock()
-		if stop != nil {
-			stop()
+		if !m.transcribing {
+			m.transcribing = true
+			m.stopRec()
 		}
 		return nil
 	}
@@ -265,13 +276,15 @@ func (m *Model) toggleRecording() tea.Cmd {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	m.mu.Lock()
-	m.stopRec = cancel
-	m.mu.Unlock()
-	m.recording = true
+	stop := make(chan struct{})
+	m.stopRec, m.abandonRec = func() { close(stop) }, cancel
+	m.recID++
+	id := m.recID
+	m.recording, m.transcribing = true, false
 	go func() {
-		text, err := m.opts.Record(ctx)
-		m.send(RecordedMsg{Text: text, Err: err})
+		defer cancel()
+		text, err := m.opts.Record(ctx, stop)
+		m.send(RecordedMsg{ID: id, Text: text, Err: err})
 	}()
 	return nil
 }
@@ -297,18 +310,23 @@ func (m *Model) startParrot() tea.Cmd {
 func (m *Model) parrotEvent(ev core.ParrotEvent) {
 	switch ev.Kind {
 	case core.ParrotHeard:
-		m.parrot = append(m.parrot, parrotLine{heard: ev.Text})
-	case core.ParrotSaid:
-		if n := len(m.parrot); n > 0 {
-			m.parrot[n-1].said = ev.Text
-			m.parrot[n-1].latency = parrotLatency(ev)
-		}
-	case core.ParrotInterrupted:
-		if n := len(m.parrot); n > 0 {
-			m.parrot[n-1].said = ev.Text
-			m.parrot[n-1].interrupted = true
-			m.parrot[n-1].played = fmt.Sprintf("%.1f s", ev.Played.Seconds())
-			m.parrot[n-1].latency = parrotLatency(ev)
+		m.parrot = append(m.parrot, parrotLine{turn: ev.Turn, heard: ev.Text})
+	case core.ParrotSpeaking:
+		m.parrotErr = nil // it works again
+	case core.ParrotSaid, core.ParrotInterrupted:
+		// A second utterance may already be on screen, so match by turn. From
+		// the end: a restarted Parrot numbers its turns from 1 again.
+		for i := len(m.parrot) - 1; i >= 0; i-- {
+			l := &m.parrot[i]
+			if l.turn != ev.Turn {
+				continue
+			}
+			l.said, l.latency = ev.Text, parrotLatency(ev)
+			if ev.Kind == core.ParrotInterrupted {
+				l.interrupted = true
+				l.played = fmt.Sprintf("%.1f s", ev.Played.Seconds())
+			}
+			break
 		}
 	case core.ParrotError:
 		m.parrotErr = ev.Err
@@ -321,16 +339,18 @@ func (m *Model) parrotEvent(ev core.ParrotEvent) {
 	}
 }
 
+// stopTelephone cancels the run and abandons the recording, if any.
 func (m *Model) stopTelephone() {
 	m.mu.Lock()
-	cancel, stop := m.cancel, m.stopRec
+	cancel := m.cancel
 	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	if stop != nil {
-		stop()
+	if m.abandonRec != nil {
+		m.abandonRec()
 	}
+	m.recording, m.transcribing = false, false
 }
 
 func (m *Model) stopParrot() {
@@ -355,61 +375,83 @@ func (m *Model) View() tea.View {
 	return v
 }
 
-// Render is the screen as text.
+// Render is the screen as text, fitted to the terminal once its size is known.
 func (m *Model) Render() string {
-	var b strings.Builder
+	engines := m.opts.Engines
+	if m.mode == "parrot" && m.opts.ParrotEngines != "" {
+		engines = m.opts.ParrotEngines
+	}
 	header := "doublespeak · " + m.mode
-	if m.opts.Engines != "" {
-		header += " · " + m.opts.Engines
+	if engines != "" {
+		header += " · " + engines
 	}
-	if m.opts.Err != nil {
-		fmt.Fprintf(&b, "%s\n\n%v\n\n", header, m.opts.Err)
-		b.WriteString("Give doublespeak an engine: set NTSPEECH_MODELS_DIR to sherpa-onnx models,\n")
-		b.WriteString("build with the Apple bridge (task build-doublespeak-apple), or set a cloud provider's key.\n\n")
-		b.WriteString("q: quit")
-		return b.String()
-	}
-	if m.mode == "parrot" {
-		m.renderParrot(&b, header)
-	} else {
-		m.renderTelephone(&b, header)
-	}
-	return b.String()
-}
-
-func (m *Model) renderTelephone(b *strings.Builder, header string) {
-	status := ""
 	switch {
-	case m.recording:
-		status = "  ● recording"
-	case m.running:
-		status = fmt.Sprintf("  round %d", len(m.rounds)+1)
+	case m.opts.Err != nil:
+		return m.renderNoEngine(header)
+	case m.mode == "parrot":
+		return m.renderParrot(header)
+	default:
+		return m.renderTelephone(header)
 	}
-	fmt.Fprintf(b, "%s%s\n\n%s\n\n", header, status, m.input.View())
-	if m.original != "" {
-		fmt.Fprintf(b, " 0  %s\n", m.original)
-	}
-	for _, r := range m.rounds {
-		heard := r.Heard
-		if heard == "" {
-			heard = "(nothing heard)"
-		}
-		fmt.Fprintf(b, " %d  %-48s WER %3s   %s\n", r.Round, heard, fmt.Sprintf("%.0f%%", r.WER*100), r.Label)
-		fmt.Fprintf(b, "      %s\n", core.FormatRoundLatency(r))
-	}
-	if !m.running && len(m.rounds) > 0 {
-		b.WriteString("\n")
-		for _, line := range core.FormatRunLatency(core.SummarizeLatency(m.rounds)) {
-			fmt.Fprintf(b, " %s\n", line)
-		}
-	}
-	if m.runErr != nil {
-		fmt.Fprintf(b, "\nerror: %v\n", m.runErr)
-	}
-	b.WriteString("\nenter: run · ctrl+r: say a sentence · tab: parrot · esc: quit")
 }
 
-func (m *Model) renderParrot(b *strings.Builder, header string) {
+func (m *Model) renderNoEngine(header string) string {
+	top := append(hang(m.width, "", header), "")
+	top = append(top, hang(m.width, "", m.opts.Err.Error())...)
+	top = append(top, "")
+	top = append(top, hang(m.width, "", "Give doublespeak an engine: set NTSPEECH_MODELS_DIR to sherpa-onnx models, "+
+		"build with the Apple bridge (task build-doublespeak-apple), or set a cloud provider's key.")...)
+	return fit(m.height, top, nil, []string{"", "q: quit"}, "")
+}
+
+func (m *Model) renderTelephone(header string) string {
+	switch {
+	case m.transcribing:
+		header += "  … transcribing"
+	case m.recording:
+		header += "  ● recording"
+	case m.running:
+		header += fmt.Sprintf("  round %d", len(m.rounds)+1)
+	}
+	top := append(hang(m.width, "", header), "", m.input.View(), "")
+	if m.original != "" {
+		top = append(top, hang(m.width, " 0  ", m.original)...)
+	}
+	blocks := make([][]string, len(m.rounds))
+	for i, r := range m.rounds {
+		blocks[i] = roundLines(m.width, r)
+	}
+	var bottom []string
+	if !m.running && len(m.rounds) > 0 {
+		bottom = append(bottom, "")
+		for _, line := range core.FormatRunLatency(core.SummarizeLatency(m.rounds)) {
+			bottom = append(bottom, hang(m.width, " ", line)...)
+		}
+	}
+	bottom = append(bottom, m.errorLines(m.runErr)...)
+	bottom = append(bottom, "")
+	bottom = append(bottom, hang(m.width, "", "enter: run · ctrl+r: say a sentence · tab: parrot · esc: quit")...)
+	return fit(m.height, top, blocks, bottom, "round")
+}
+
+// roundLines is one Telephone round: what was heard and its error rate on one
+// line where that fits, and its timings below.
+func roundLines(width int, r core.RoundResult) []string {
+	heard := r.Heard
+	if heard == "" {
+		heard = "(nothing heard)"
+	}
+	wer := fmt.Sprintf("WER %3s", fmt.Sprintf("%.0f%%", r.WER*100))
+	line := fmt.Sprintf(" %d  %-48s %s   %s", r.Round, heard, wer, r.Label)
+	latency := core.FormatRoundLatency(r)
+	if width > 0 && ansi.StringWidth(line) > width {
+		return append(hang(width, fmt.Sprintf(" %d  ", r.Round), heard),
+			hang(width, "      ", wer+" · "+r.Label+" · "+latency)...)
+	}
+	return append([]string{line}, hang(width, "      ", latency)...)
+}
+
+func (m *Model) renderParrot(header string) string {
 	duplex := "half-duplex: it stops listening while it speaks (--headphones for barge-in)"
 	if m.opts.Headphones {
 		duplex = "barge-in: talk over it to stop it"
@@ -418,18 +460,31 @@ func (m *Model) renderParrot(b *strings.Builder, header string) {
 	if m.parrotState == "" {
 		state = "● starting"
 	}
-	fmt.Fprintf(b, "%s  %s\n%s\n\n", header, state, duplex)
-	for _, l := range m.parrot {
-		fmt.Fprintf(b, "you    %s\n", l.heard)
-		switch {
-		case l.interrupted:
-			fmt.Fprintln(b, withLatency(fmt.Sprintf("said   %s—   ✂ interrupted after %s", l.said, l.played), l.latency))
-		case l.said != "":
-			fmt.Fprintln(b, withLatency("said   "+l.said, l.latency))
+	top := hang(m.width, "", header+"  "+state)
+	top = append(top, hang(m.width, "", duplex)...)
+	top = append(top, "")
+	blocks := make([][]string, len(m.parrot))
+	for i, l := range m.parrot {
+		blocks[i] = hang(m.width, "you    ", l.heard)
+		said := l.said
+		if l.interrupted {
+			if said != "" { // engines without word timings cannot say
+				said += "—   "
+			}
+			said += "✂ interrupted after " + l.played
+		}
+		if said != "" {
+			blocks[i] = append(blocks[i], hang(m.width, "said   ", withLatency(said, l.latency))...)
 		}
 	}
-	if m.parrotErr != nil {
-		fmt.Fprintf(b, "\nerror: %v\n", m.parrotErr)
+	bottom := append(m.errorLines(m.parrotErr), "")
+	bottom = append(bottom, hang(m.width, "", "tab: telephone · q: quit")...)
+	return fit(m.height, top, blocks, bottom, "turn")
+}
+
+func (m *Model) errorLines(err error) []string {
+	if err == nil {
+		return nil
 	}
-	b.WriteString("\ntab: telephone · q: quit")
+	return append([]string{""}, hang(m.width, "", "error: "+err.Error())...)
 }

@@ -12,7 +12,7 @@ task build-doublespeak-apple && bin/doublespeak    # macOS: Apple speech as well
 ```
 
 - **Telephone:** type a sentence and press `enter`, or press `ctrl+r`, say it, and press `ctrl+r` again. Each round shows what was heard, its word error rate (WER) against your original, and which voice, engine, and listener it used. Rounds rotate through the engines available (Apple, sherpa, any cloud engine with a key) and through ntspeech's catalog voices.
-- **Parrot:** press `tab`. Talk, pause, and it repeats what it heard in another voice. By default it is **half-duplex**: it stops listening while it speaks, so its own voice from your speakers cannot interrupt it. With headphones, run with `--headphones` and talk over it to cut it off; the screen shows how much it had said.
+- **Parrot:** press `tab`. Talk, pause, and it repeats what it heard in another voice. By default it is **half-duplex**: it stops listening while it speaks, so its own voice from your speakers cannot interrupt it. With headphones, run with `--headphones` and talk over it to cut it off; the screen shows how much it had said, or just for how long it spoke if the engine gives no word timings.
 - `esc` or `ctrl+c` quits; `q` quits in Parrot.
 
 ## Latency
@@ -25,21 +25,31 @@ task build-doublespeak-apple && bin/doublespeak    # macOS: Apple speech as well
 
 ```sh
 task test-doublespeak-telephone -- --rounds 3
-bin/doublespeak --telephone --script sentences.txt --rounds 5 --max-wer 0.4
+bin/doublespeak --telephone --script sentences.txt --rounds 5 --max-wer 0.4    # after task build-doublespeak
 ```
 
-Runs every sentence (one per line; blank lines and `#` comments are skipped; a built-in script is used without `--script`) and prints each round and a summary. Exit codes: `0` ok, `1` a final WER above `--max-wer` (default 0.5) or a failed run, `2` no speech engine available.
+Runs every sentence (one per line; blank lines and `#` comments are skipped; a built-in script is used without `--script`) and prints each round and a summary. `bin/doublespeak` exits with:
+
+| Code | Meaning |
+| :--- | :--- |
+| `0` | Every final WER was within `--max-wer` (default 0.5) |
+| `1` | A final WER was above it, a run failed, or the script had no sentences |
+| `2` | No speech engine available, or the one asked for could not be used; CI can treat this as skipped |
+| `64` | A mistake on the command line, including an unknown engine or a cloud engine with `--local` |
+
+`task` reports its own code (201) for any failure; `task --exit-code test-doublespeak-telephone` passes these through.
 
 ## Flags
 
 | Flag | Meaning |
 | :--- | :--- |
-| `--telephone` | Headless Telephone over `--script`, then exit |
+| `--telephone` | Headless Telephone, then exit |
+| `--script FILE` | Headless sentences, one per line (default: a built-in script) |
 | `--parrot` | Start in Parrot |
 | `--rounds N` | Rounds per sentence (default 5) |
 | `--max-wer X` | Headless failure threshold, 0–1 (default 0.5) |
 | `--headphones` | Parrot listens while speaking (barge-in) |
-| `--listener ID`, `--speaker ID` | Force an engine: `apple`, `sherpa`, `elevenlabs`, `deepgram`, `cartesia`, `mistral` (listener), `fake` |
+| `--listener ID`, `--speaker ID` | Force an engine: `apple`, `sherpa`, `elevenlabs`, `deepgram`, `cartesia` (speaker only), `mistral` (listener only), `fake` |
 | `--voice NAME` | One catalog voice instead of rotating: `default`, `specialist`, `narrator`, `terminal`, `cybers.aria`, `cybers.jax` |
 | `--local` | Never use cloud engines |
 | `--models-dir DIR` | sherpa-onnx models (default `$NTSPEECH_MODELS_DIR`) |

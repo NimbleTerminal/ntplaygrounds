@@ -62,10 +62,11 @@ func NewPlayer(o PlayerOptions) (*Player, error) {
 	return &Player{src: src, out: out, gen: 1}, nil
 }
 
-// Enqueue appends speech to the current clip, blocking while the buffer is
-// full. It returns early, dropping the rest, when ctx ends or a Reset starts
-// a new clip.
-func (p *Player) Enqueue(ctx context.Context, samples []int16, f ntspeech.PCMFormat) error {
+// Enqueue appends speech to clip, the value Reset returned when it began,
+// blocking while the buffer is full. It drops the rest when ctx ends or once
+// clip is no longer the current one, so a Reset silences speech still being
+// written.
+func (p *Player) Enqueue(ctx context.Context, clip uint64, samples []int16, f ntspeech.PCMFormat) error {
 	f = f.WithDefaults()
 	mono, err := ntspeech.DownmixMono(nil, samples, f.Channels)
 	if err != nil {
@@ -80,9 +81,13 @@ func (p *Player) Enqueue(ctx context.Context, samples []int16, f ntspeech.PCMFor
 	for len(mono) > 0 {
 		n := min(chunk, len(mono))
 		p.mu.Lock()
-		gen, pts := p.gen, p.queued
+		current, pts := p.gen == clip, p.queued
 		p.mu.Unlock()
-		ok, err := p.src.WriteInt16(mono[:n], pcm.ChunkMeta{Generation: gen, PTS: pts, Discontinuity: pts == 0})
+		if !current {
+			return nil
+		}
+		// The source drops a write whose generation a Flush has passed.
+		ok, err := p.src.WriteInt16(mono[:n], pcm.ChunkMeta{Generation: clip, PTS: pts, Discontinuity: pts == 0})
 		if err != nil {
 			return err
 		}
@@ -92,16 +97,10 @@ func (p *Player) Enqueue(ctx context.Context, samples []int16, f ntspeech.PCMFor
 				return ctx.Err()
 			case <-time.After(5 * time.Millisecond):
 			}
-			p.mu.Lock()
-			reset := p.gen != gen
-			p.mu.Unlock()
-			if reset {
-				return nil
-			}
 			continue
 		}
 		p.mu.Lock()
-		if p.gen != gen {
+		if p.gen != clip {
 			p.mu.Unlock()
 			return nil
 		}
@@ -137,20 +136,22 @@ func (p *Player) Queued() time.Duration {
 	return p.queued
 }
 
-// Reset silences the current clip at once and starts a new one at 0.
-func (p *Player) Reset() {
+// Reset silences the current clip at once and starts a new one at 0. It
+// returns the new clip, for Enqueue.
+func (p *Player) Reset() uint64 {
 	p.mu.Lock()
 	p.gen++
 	p.queued = 0
 	gen := p.gen
 	p.mu.Unlock()
 	p.src.Flush(gen)
+	return gen
 }
 
 // Play plays one clip from the start and returns once it has been heard.
 func (p *Player) Play(ctx context.Context, samples []int16, f ntspeech.PCMFormat) error {
-	p.Reset()
-	if err := p.Enqueue(ctx, samples, f); err != nil {
+	clip := p.Reset()
+	if err := p.Enqueue(ctx, clip, samples, f); err != nil {
 		p.Reset()
 		return err
 	}

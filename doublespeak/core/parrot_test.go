@@ -25,9 +25,12 @@ type clockOut struct {
 	resets int
 }
 
-func (o *clockOut) Enqueue(_ context.Context, s []int16, f ntspeech.PCMFormat) error {
+func (o *clockOut) Enqueue(_ context.Context, clip uint64, s []int16, f ntspeech.PCMFormat) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if clip != uint64(o.resets) {
+		return nil
+	}
 	if o.queued == 0 {
 		o.start = time.Now()
 	}
@@ -50,11 +53,12 @@ func (o *clockOut) Queued() time.Duration {
 	return o.queued
 }
 
-func (o *clockOut) Reset() {
+func (o *clockOut) Reset() uint64 {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.queued = 0
 	o.resets++
+	return uint64(o.resets)
 }
 
 func (o *clockOut) resetCount() int {
@@ -280,8 +284,8 @@ type slowOut struct {
 	once  sync.Once
 }
 
-func (o *slowOut) Enqueue(ctx context.Context, s []int16, f ntspeech.PCMFormat) error {
-	_ = o.clockOut.Enqueue(ctx, s, f)
+func (o *slowOut) Enqueue(ctx context.Context, clip uint64, s []int16, f ntspeech.PCMFormat) error {
+	_ = o.clockOut.Enqueue(ctx, clip, s, f)
 	select {
 	case <-o.reset:
 		return nil
@@ -292,11 +296,11 @@ func (o *slowOut) Enqueue(ctx context.Context, s []int16, f ntspeech.PCMFormat) 
 
 // Reset releases Enqueue only when it interrupts queued audio, so the reset
 // that starts each reply does not count.
-func (o *slowOut) Reset() {
+func (o *slowOut) Reset() uint64 {
 	if o.clockOut.Queued() > 0 {
 		o.once.Do(func() { close(o.reset) })
 	}
-	o.clockOut.Reset()
+	return o.clockOut.Reset()
 }
 
 // Holds that a barge-in is acted on at once even while the output is still
@@ -471,5 +475,88 @@ func TestParrotAudibleIsNotQuantized(t *testing.T) {
 	// clockOut starts playing the moment audio is enqueued.
 	if ev := waitFor(t, p, ParrotSaid, &seen); ev.Audible <= 0 || ev.Audible > 5*time.Millisecond {
 		t.Fatalf("Audible = %v, want under 5ms for an output that plays at once", ev.Audible)
+	}
+}
+
+// failingSpeaker synthesizes its first sentence and fails on every later one.
+type failingSpeaker struct {
+	ntspeech.Speaker
+	mu    sync.Mutex
+	calls int
+}
+
+func (s *failingSpeaker) Synthesize(ctx context.Context, req ntspeech.SpeakRequest) (ntspeech.SpeechStream, error) {
+	s.mu.Lock()
+	s.calls++
+	fail := s.calls > 1
+	s.mu.Unlock()
+	if fail {
+		return nil, errors.New("503 from the speech service")
+	}
+	return s.Speaker.Synthesize(ctx, req)
+}
+
+// Holds that when a reply fails partway, half-duplex Parrot silences what it
+// had queued before it listens again, so it never hears itself.
+func TestParrotSilencesFailedReply(t *testing.T) {
+	out := &clockOut{}
+	p := NewParrot(ParrotConfig{
+		Listener: fake.NewListener(fake.ListenerOptions{Turns: []fake.ScriptedTurn{{
+			Final: "This first sentence has quite a lot of words to say out loud. The second one fails."}}}),
+		Speaker: &failingSpeaker{Speaker: fake.NewSpeaker(fake.SpeakerOptions{})},
+		VAD:     conversation.NewEnergyVAD(conversation.EnergyVADOptions{}),
+		Out:     out,
+	})
+	t.Cleanup(func() { _ = p.Close() })
+	feed(t, p, true, 600*time.Millisecond)
+	feed(t, p, false, 1200*time.Millisecond)
+
+	timeout := time.After(5 * time.Second)
+	for failed := false; !failed; {
+		select {
+		case ev := <-p.Events():
+			failed = ev.Kind == ParrotError
+			if failed && ev.Turn != 1 {
+				t.Errorf("the error names turn %d, want 1", ev.Turn)
+			}
+		case <-timeout:
+			t.Fatal("the failed reply was never reported")
+		}
+	}
+	for !p.tm.GateOpen() {
+		if q := out.Queued(); q > 0 {
+			t.Fatalf("%v of the failed reply is still queued to play", q)
+		}
+		select {
+		case <-timeout:
+			t.Fatal("Parrot never listened again")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	if q := out.Queued(); q > 0 {
+		t.Fatalf("listening with %v of the failed reply still to play", q)
+	}
+}
+
+// Holds that events name the utterance they are about, also when a second one
+// is heard before the first has been answered.
+func TestParrotEventsNameTheirTurn(t *testing.T) {
+	p := NewParrot(ParrotConfig{
+		Listener: fake.NewListener(fake.ListenerOptions{}),
+		Speaker:  fake.NewSpeaker(fake.SpeakerOptions{}),
+		VAD:      conversation.NewEnergyVAD(conversation.EnergyVADOptions{}),
+		Out:      &clockOut{},
+	})
+	t.Cleanup(func() { _ = p.Close() })
+	p.mu.Lock()
+	p.pending = []utterance{{turn: 2, text: "world"}}
+	id := p.claimLocked(utterance{turn: 1, text: "hello"})
+	p.mu.Unlock()
+	p.startReply(id, "hello")
+	var seen []ParrotEvent
+	for i, want := range []string{"hello", "world"} {
+		if ev := waitFor(t, p, ParrotSaid, &seen); ev.Turn != i+1 || ev.Text != want {
+			t.Fatalf("said %q as turn %d, want %q as turn %d", ev.Text, ev.Turn, want, i+1)
+		}
 	}
 }

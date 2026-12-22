@@ -86,3 +86,11 @@ func TestRunHeadlessShowsLatency(t *testing.T) {
 		t.Errorf("summary missing or after the worst WER line:\n%s", s)
 	}
 }
+
+// Holds that a script with nothing to say fails instead of passing unheard.
+func TestRunHeadlessEmptyScript(t *testing.T) {
+	var out bytes.Buffer
+	if code := runHeadless(context.Background(), fakeConfig(t, 1, "# only a comment"), &out); code != 1 {
+		t.Fatalf("exit %d, want 1; output:\n%s", code, out.String())
+	}
+}

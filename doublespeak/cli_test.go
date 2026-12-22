@@ -43,6 +43,13 @@ func TestParseFlags(t *testing.T) {
 		{"--max-wer", "-0.1"},
 		{"--telephone", "--parrot"},
 		{"stray"},
+		{"--max-wer", "NaN"},
+		{"--script", "s.txt"},
+		{"--speaker", "shrepa"},
+		{"--listener", "cartesia"},
+		{"--speaker", "mistral"},
+		{"--local", "--listener", "deepgram"},
+		{"--local", "--speaker", "elevenlabs"},
 	} {
 		if _, err := parseFlags(bad); err == nil {
 			t.Errorf("parseFlags(%q) accepted", bad)

@@ -90,8 +90,12 @@ func FormatRunLatency(s RunLatency) []string {
 		if e.Rounds == 1 {
 			unit = "round"
 		}
+		first := "–"
+		if !math.IsNaN(e.RTF) { // some round had audio
+			first = fmtMS(e.FirstAudio)
+		}
 		lines = append(lines, fmt.Sprintf("%s  median first audio %s · done %s · rtf %s · %d %s",
-			e.Engine, fmtMS(e.FirstAudio), fmtMS(e.Done), fmtRTF(e.RTF), e.Rounds, unit))
+			e.Engine, first, fmtMS(e.Done), fmtRTF(e.RTF), e.Rounds, unit))
 	}
 	if s.ListenerID != "" {
 		lines = append(lines, fmt.Sprintf("%s (listener)  median transcribe %s", s.ListenerID, fmtMS(s.Transcribe)))

@@ -22,7 +22,7 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "doublespeak:", err)
-		os.Exit(2)
+		os.Exit(exitUsage)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -33,6 +33,6 @@ func main() {
 	}
 	if err := runTUI(ctx, cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "doublespeak:", err)
-		os.Exit(1)
+		os.Exit(exitFailed)
 	}
 }

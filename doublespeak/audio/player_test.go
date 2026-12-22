@@ -68,7 +68,7 @@ func TestPlayerResamples(t *testing.T) {
 
 func TestPlayerReset(t *testing.T) {
 	p := newNullPlayer(t)
-	if err := p.Enqueue(context.Background(), tone(16000, 2*time.Second), ntspeech.PCMFormat{SampleRate: 16000, Channels: 1}); err != nil {
+	if err := p.Enqueue(context.Background(), p.Reset(), tone(16000, 2*time.Second), ntspeech.PCMFormat{SampleRate: 16000, Channels: 1}); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -95,5 +95,26 @@ func TestPlayerPlayCancels(t *testing.T) {
 	}
 	if took := time.Since(start); took > 600*time.Millisecond {
 		t.Fatalf("Play took %v to stop after cancel at 300ms", took)
+	}
+}
+
+// Holds that Reset silences speech that is still being written, whenever it
+// lands: nothing of the old clip may carry into the new one.
+func TestPlayerResetDuringEnqueue(t *testing.T) {
+	p := newNullPlayer(t)
+	f := ntspeech.PCMFormat{SampleRate: 48000, Channels: 1}
+	speech := tone(48000, 1500*time.Millisecond)
+	for i := range 300 {
+		clip := p.Reset()
+		done := make(chan error, 1)
+		go func() { done <- p.Enqueue(context.Background(), clip, speech, f) }()
+		time.Sleep(time.Duration(i%30) * 20 * time.Microsecond)
+		p.Reset()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if q := p.Queued(); q != 0 {
+			t.Fatalf("reset %d: %v of the old clip carried into the new one", i, q)
+		}
 	}
 }

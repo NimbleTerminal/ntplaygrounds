@@ -161,11 +161,10 @@ tasks:
 
   test-doublespeak-telephone:
     desc: 'Run Telephone headless with real engines (NTSPEECH_MODELS_DIR for sherpa; pass flags after --)'
-    env:
-      GOWORK: '{{.ROOT_DIR}}/go.work'
-      CGO_ENABLED: '1'
+    deps: [build-doublespeak]
     cmds:
-      - go -C doublespeak run . --telephone {{.CLI_ARGS}}
+      # Not `go run`, which turns every failure into exit code 1.
+      - bin/doublespeak --telephone {{.CLI_ARGS}}
 
   doublespeak-apple-lib:
     desc: 'Build ntspeech''s Apple bridge (libNTSpeechApple.a) into doublespeak/dist/apple'

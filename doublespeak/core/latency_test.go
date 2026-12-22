@@ -71,3 +71,11 @@ func TestSummarizeSkipsSilentRounds(t *testing.T) {
 		t.Fatalf("median first audio = %v, want 100ms (the silent round skipped)", got)
 	}
 }
+
+// An engine that never produced audio has no first-audio time to show.
+func TestFormatRunLatencySilentEngine(t *testing.T) {
+	lines := FormatRunLatency(SummarizeLatency([]RoundResult{round("a", 0, 180*ms, 0, 50*ms)}))
+	if want := "a  median first audio – · done 180 ms · rtf – · 1 round"; lines[0] != want {
+		t.Fatalf("got %q, want %q", lines[0], want)
+	}
+}
