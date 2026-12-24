@@ -6,6 +6,10 @@
 
 - Try doublespeak, a new terminal playground for speech. In Telephone, type or say a sentence and watch it drift as it is spoken and transcribed again and again, with a word error rate for each round. In Parrot, talk and it repeats what it heard in another voice; with headphones and `--headphones`, talk over it to cut it off. It runs on macOS and Linux with on-device engines (Apple, sherpa-onnx) or cloud ones, and `doublespeak --telephone` runs headless as an end-to-end check. It shows latency as it goes: how fast each round was spoken and transcribed, medians per engine at the end of a run, and how quickly Parrot answered and was heard.
 
+### Changed
+
+- Citysim now uses nt3d v0.16.2, ntmaps v0.9.0, ntpicture v0.3.2, booba v0.15.0, and Bubble Tea v2.4.1.
+
 ## v0.0.1 — 2026-12-15
 
 ### Added
