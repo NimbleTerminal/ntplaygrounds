@@ -10,6 +10,10 @@
 
 - Citysim now uses nt3d v0.17.0, ntmaps v0.10.0, ntactor v0.5.0, ntpicture v0.4.0, booba v0.16.1, and Bubble Tea v2.4.2.
 
+### Fixed
+
+- Citysim no longer freezes the browser tab on machines that take longer than 50 ms to draw a frame.
+
 ## v0.0.1 — 2026-12-15
 
 ### Added

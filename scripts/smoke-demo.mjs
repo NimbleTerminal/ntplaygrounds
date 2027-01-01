@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 import { setTimeout as delay } from 'node:timers/promises';
+import { Worker } from 'node:worker_threads';
 
 const demo = process.argv[2];
 assert.ok(['citysim'].includes(demo));
@@ -13,7 +14,12 @@ const go = new Go();
 let exitCode;
 go.exit = code => { exitCode = code; };
 const { instance } = await WebAssembly.instantiate(await readFile(`web/demos/${demo}.wasm`), go.importObject);
-const timeout = setTimeout(() => { console.error(`${demo}: timed out`); process.exit(1); }, 15000);
+// In its own thread: a demo that never yields would keep a timer here from firing.
+const watchdog = new Worker(`setTimeout(() => {
+  require('node:fs').writeSync(2, ${JSON.stringify(`${demo}: timed out
+`)});
+  process.kill(process.pid, 'SIGKILL');
+}, 15000)`, { eval: true });
 const running = go.run(instance);
 
 try {
@@ -77,6 +83,6 @@ try {
   assert.equal(globalThis.bubbletea_exited, true, 'exit published to adapter');
   console.log(`${demo}: startup, actions, resize, exact demo state transitions, and clean exit passed`);
 } finally {
-  clearTimeout(timeout);
+  await watchdog.terminate();
 }
 process.exit(0);
