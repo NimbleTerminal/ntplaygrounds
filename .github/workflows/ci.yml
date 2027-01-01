@@ -22,7 +22,9 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: citysim/go.mod
-          cache-dependency-path: citysim/go.sum
+          cache-dependency-path: |
+            citysim/go.sum
+            doublespeak/go.sum
       - name: Set up Node
         if: matrix.os == 'ubuntu-latest'
         uses: actions/setup-node@v7
