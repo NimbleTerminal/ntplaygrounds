@@ -83,6 +83,8 @@ try {
   assert.equal(globalThis.bubbletea_exited, true, 'exit published to adapter');
   console.log(`${demo}: startup, actions, resize, exact demo state transitions, and clean exit passed`);
 } finally {
-  await watchdog.terminate();
+  watchdog.unref();
 }
+// At once, without awaiting anything: the program's last timers are still
+// pending, and wasm_exec.js throws if one fires after the program has exited.
 process.exit(0);
