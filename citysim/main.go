@@ -35,7 +35,11 @@ import (
 
 type tickMsg struct{}
 
-const tickInterval = 50 * time.Millisecond
+func tickCmd() tea.Cmd {
+	return tea.Tick(50*time.Millisecond, func(time.Time) tea.Msg {
+		return tickMsg{}
+	})
+}
 
 type helpKeys []key.Binding
 

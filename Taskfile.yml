@@ -58,13 +58,6 @@ tasks:
     cmds:
       - go -C citysim test -mod=readonly -race ./...
 
-  test-wasm:
-    desc: 'Run the browser-only tests under Node'
-    env:
-      CGO_ENABLED: '0'
-    cmds:
-      - GOOS=js GOARCH=wasm go -C citysim test -mod=readonly -exec "$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run 'TestTick' .
-
   vet:
     desc: 'Run go vet across all demo modules'
     cmds:
@@ -124,8 +117,10 @@ tasks:
     cmds:
       - node --check web/site.js
       - node scripts/check-site.mjs
+      # --liftoff-only slows WebAssembly, so that a frame outlasts the tick. That
+      # froze the browser tab before booba v0.17.0.
       - for: [citysim]
-        cmd: node scripts/smoke-demo.mjs {{.ITEM}}
+        cmd: node --liftoff-only scripts/smoke-demo.mjs {{.ITEM}}
 
   serve-wasm-site:
     desc: 'Build and serve the WASM demo gallery at http://localhost:8000/web/'

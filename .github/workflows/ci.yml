@@ -49,9 +49,7 @@ jobs:
         run: task ci
       - name: Build and smoke-test WASM site
         if: matrix.os == 'ubuntu-latest'
-        run: |
-          task test-wasm
-          task build-wasm-site
+        run: task build-wasm-site
 
   # Runs after Linux, because Macs are scarce and can be billed by the minute.
   # The repository variable MACOS_RUNNER names the runner; with none set it is
