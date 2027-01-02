@@ -4,9 +4,9 @@ go 1.27.0
 
 require (
 	charm.land/bubbles/v2 v2.2.2
-	charm.land/bubbletea/v2 v2.4.2
-	github.com/lrstanley/bubblezone/v2 v2.0.1
-	nimbleterminal.dev/booba v0.16.1
+	charm.land/bubbletea/v2 v2.5.0
+	github.com/lrstanley/bubblezone/v2 v2.0.2
+	nimbleterminal.dev/booba v0.17.0
 	nimbleterminal.dev/nt3d v0.17.0
 	nimbleterminal.dev/ntactor v0.5.0
 	nimbleterminal.dev/ntmaps v0.10.0

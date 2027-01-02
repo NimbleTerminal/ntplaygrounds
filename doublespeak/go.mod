@@ -4,10 +4,10 @@ go 1.27.0
 
 require (
 	charm.land/bubbles/v2 v2.2.2
-	charm.land/bubbletea/v2 v2.4.2
+	charm.land/bubbletea/v2 v2.5.0
 	github.com/charmbracelet/x/ansi v0.12.4
 	github.com/spf13/pflag v1.1.0
-	nimbleterminal.dev/booba v0.16.1
+	nimbleterminal.dev/booba v0.17.0
 	nimbleterminal.dev/ntaudio v0.3.0
 	nimbleterminal.dev/ntspeech v0.1.2
 	nimbleterminal.dev/ntspeech/sherpa v0.1.2
