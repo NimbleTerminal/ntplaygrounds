@@ -52,16 +52,19 @@ tasks:
     desc: 'Run tests across all demo modules'
     cmds:
       - go -C citysim test -mod=readonly ./...
+      - task: test-doublespeak
 
   test-race:
     desc: 'Run tests with the race detector'
     cmds:
       - go -C citysim test -mod=readonly -race ./...
+      - task: test-race-doublespeak
 
   vet:
     desc: 'Run go vet across all demo modules'
     cmds:
       - go -C citysim vet -mod=readonly ./...
+      - task: vet-doublespeak
 
   cross:
     desc: 'Vet and build across supported platforms without CGO'
@@ -80,6 +83,7 @@ tasks:
     cmds:
       - mkdir -p bin
       - go -C citysim build -mod=readonly -o ../bin/citysim .
+      - task: build-doublespeak
 
   run-citysim:
     desc: 'Run the interactive 3D city actor and traffic simulation demo'
@@ -136,18 +140,40 @@ tasks:
   # doublespeak is native only, so it stays out of the WASM site. It links
   # sherpa-onnx and the sound devices through cgo, which its tasks turn on;
   # on Windows, where that is not tested, ci only vets it without cgo.
-  check-doublespeak:
-    desc: 'Format-check, vet (with and without cgo), and race-test doublespeak'
+  test-doublespeak:
+    desc: 'Run doublespeak tests'
     platforms: [darwin, linux]
     env:
       CGO_ENABLED: '1'
     cmds:
+      - go -C doublespeak test -mod=readonly ./...
+
+  test-race-doublespeak:
+    desc: 'Run doublespeak tests with the race detector'
+    platforms: [darwin, linux]
+    env:
+      CGO_ENABLED: '1'
+    cmds:
+      - go -C doublespeak test -mod=readonly -race ./...
+
+  vet-doublespeak:
+    desc: 'Run go vet on doublespeak (with and without cgo)'
+    platforms: [darwin, linux]
+    env:
+      CGO_ENABLED: '1'
+    cmds:
+      - go -C doublespeak vet -mod=readonly ./...
+      - CGO_ENABLED=0 go -C doublespeak vet -mod=readonly ./...
+
+  check-doublespeak:
+    desc: 'Format-check, vet (with and without cgo), and race-test doublespeak'
+    platforms: [darwin, linux]
+    cmds:
       - |
         files="$(gofmt -l doublespeak)"
         if [ -n "$files" ]; then printf '%s\n' "$files"; exit 1; fi
-      - go -C doublespeak vet ./...
-      - CGO_ENABLED=0 go -C doublespeak vet ./...
-      - go -C doublespeak test -race ./...
+      - task: vet-doublespeak
+      - task: test-race-doublespeak
 
   build-doublespeak:
     desc: 'Build bin/doublespeak (sherpa and cloud engines)'
@@ -156,7 +182,7 @@ tasks:
       CGO_ENABLED: '1'
     cmds:
       - mkdir -p bin
-      - go -C doublespeak build -o ../bin/doublespeak .
+      - go -C doublespeak build -mod=readonly -o ../bin/doublespeak .
 
   run-doublespeak:
     desc: 'Run doublespeak (pass flags after --)'
@@ -191,7 +217,7 @@ tasks:
       CGO_LDFLAGS: '-L{{.ROOT_DIR}}/doublespeak/dist/apple'
     cmds:
       - mkdir -p bin
-      - go -C doublespeak build -tags ntspeech_apple -o ../bin/doublespeak .
+      - go -C doublespeak build -mod=readonly -tags ntspeech_apple -o ../bin/doublespeak .
 
   check-doublespeak-apple:
     desc: 'Race-test doublespeak with the Apple bridge linked (macOS)'
@@ -201,7 +227,7 @@ tasks:
       CGO_ENABLED: '1'
       CGO_LDFLAGS: '-L{{.ROOT_DIR}}/doublespeak/dist/apple'
     cmds:
-      - go -C doublespeak test -race -tags ntspeech_apple ./...
+      - go -C doublespeak test -mod=readonly -race -tags ntspeech_apple ./...
 
   ci:
     desc: 'Full portable CI gate'
@@ -213,11 +239,9 @@ tasks:
       - task: vet
       - task: cross
       - task: build
-      - task: check-doublespeak
-      - task: build-doublespeak
 
   clean:
     desc: 'Remove generated binaries and task artifacts'
     cmds:
       - task: clean-wasm-site
-      - rm -rf bin dist .task
+      - rm -rf bin dist doublespeak/dist .task

@@ -5,7 +5,7 @@
     <a href="https://github.com/NimbleTerminal/ntplaygrounds/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
-Standalone cross-library demos and interactive playgrounds built on the [NimbleTerminal](https://github.com/NimbleTerminal) platform (`nt3d`, `ntactor`, `ntmaps`, `ntpicture`, `ntcanvas`, `booba`).
+Standalone cross-library demos and interactive playgrounds built on the [NimbleTerminal](https://github.com/NimbleTerminal) platform (`nt3d`, `ntactor`, `ntmaps`, `ntspeech`, `ntaudio`, `ntpicture`, `ntcanvas`, `booba`).
 
 [**Try out the live WASM playgrounds in your browser.**](https://nimbleterminal.github.io/ntplaygrounds)
 
@@ -25,6 +25,13 @@ Local builds require Go 1.27 or later.
 ```sh
 cd citysim
 go run .
+```
+
+Or run `doublespeak` natively (see [`doublespeak/README.md`](./doublespeak/README.md) for on-device Apple / `sherpa-onnx` and cloud engine options):
+
+```sh
+NTSPEECH_MODELS_DIR=/path/to/sherpa-models task run-doublespeak
+task build-doublespeak-apple && bin/doublespeak    # macOS: Apple speech as well
 ```
 
 Or build and serve the interactive browser WASM gallery locally:

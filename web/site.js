@@ -4,7 +4,7 @@ const demos = {
   citysim: 'CitySim 3D (Flatiron NYC)',
 };
 const help = {
-  citysim: 'v: camera (Orbit / Chase / 1st-Person POV) · [/] or click actor: cycle actor · 1/2/3/4: ped/car/moto/vendor · click ground/b: street event · e: +vendor · p: paths · t: toon · m: renderer · space: pause · q: quit.',
+  citysim: 'v: camera (Orbit / Chase / 1st-Person POV) · [/] or click actor: cycle actor · 1/2/3/4: ped/car/moto/vendor · click ground/b: street event · e: +vendor · p: paths · t: toon · g: LOD · m: renderer · space: pause · q: quit.',
 };
 const requested = new URLSearchParams(location.search).get('demo');
 const demo = Object.hasOwn(demos, requested) ? requested : 'citysim';
