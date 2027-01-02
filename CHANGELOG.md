@@ -8,7 +8,7 @@
 
 ### Changed
 
-- Citysim now uses nt3d v0.17.0, ntmaps v0.10.0, ntactor v0.5.0, ntpicture v0.4.0, booba v0.17.0, and Bubble Tea v2.5.0.
+- Citysim now uses nt3d v0.17.0, ntmaps v0.10.0, ntactor v0.5.0, ntpicture v0.4.0, booba v0.17.1, and Bubble Tea v2.5.0.
 
 ### Fixed
 
